@@ -18,12 +18,20 @@ let absent: i32 = -1; // "means" not found
 
 Never silently discard a `Result` — that is what the `#[must_use]` lint guards against. Note the distinction: `.expect("…")` does not *drop* the error, it *panics loudly* with your message, which is an acceptable prototyping placeholder; silently dropping is `let _ = result;` or `.ok()`-and-ignore. In production, propagate with `?` or handle it, rather than either panicking or dropping.
 
-Distinguish the two carriers by *meaning*, not convenience. `Option::None` means "nothing to return"; it does not mean "an operation failed". For a fallible operation that carries no error payload, return `Result<T, E>` with a dedicated unit-struct error (which implements `Error`) rather than `Option<T>` — you keep `#[must_use]` semantics and signal that both outcomes matter. Note `()` does not implement `Error`, so define a real type.
+Distinguish the two carriers by *meaning*, not convenience. `Option::None` means "nothing to return"; it does not mean "an operation failed". For a fallible operation that carries no error payload, return `Result<T, E>` with a dedicated unit-struct error (which implements `Error`) rather than `Option<T>` — you keep `#[must_use]` semantics and signal that both outcomes matter. Note `()` does not implement `Error`, so define a real type: `Error` requires `Debug + Display`, so a bare `#[derive(Debug)]` unit struct is *not* yet an error type. Write the `Display` message as a lowercase phrase with no trailing period — callers embed it in `"loading config: {err}"`.
 
 ```rust
 // Idiomatic
-#[derive(Debug)] struct ParseFailed;
+#[derive(Debug)]
+struct ParseFailed;
+
+impl std::fmt::Display for ParseFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("input could not be parsed")
+    }
+}
 impl std::error::Error for ParseFailed {}
+
 fn try_parse(s: &str) -> Result<Parsed, ParseFailed> { /* ... */ }
 
 // Avoid: None conflates "failure" with "empty"
@@ -83,11 +91,11 @@ let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes[0..64]).unwrap();
 
 ## Pair panicking entrypoints with fallible variants
 
-The buck stops somewhere: code that owns `main`, tests, and examples can legitimately `unwrap`. For public APIs, expose both a fallible and an infallible form so callers pick the contract they want — mirroring `String::from_utf8` / `from_utf8_unchecked`, or `ThreadPool::build` / `new`.
+The buck stops somewhere: code that owns `main`, tests, and examples can legitimately `unwrap`. For public APIs, expose both a fallible and an infallible form so callers pick the contract they want — mirroring `ThreadPool::new` / `build` or `Vec::with_capacity` / `try_with_capacity`. Name them the way `std` does: the plain name panics on misuse, and the fallible twin takes `try_` (or `build` for constructors). Never label the panicking form `_unchecked` — in `std` that suffix means *`unsafe`: skips a check, undefined behavior if you violate the precondition* (`str::from_utf8_unchecked`, `slice::get_unchecked`), not *safe but panicking*.
 
 ```rust
-pub fn parse(s: &str) -> Result<MyType, ParseError> { /* ... */ }
-pub fn parse_unchecked(s: &str) -> MyType { parse(s).expect("invalid input") }
+pub fn try_parse(s: &str) -> Result<MyType, ParseError> { /* ... */ }
+pub fn parse(s: &str) -> MyType { try_parse(s).expect("invalid input") } // documented panic
 
 pub fn new(size: usize) -> ThreadPool {
     assert!(size > 0); // misuse → panic
@@ -187,17 +195,18 @@ match resp.status().as_u16() {
 }
 ```
 
-## Try independent strategies with `if let Ok(_)`
+## Try independent strategies in priority order
 
-When several fallible approaches should each be attempted in priority order — installing persistence, locating a config, picking a backend — `?` is wrong: it aborts on the first failure. Chain `if let Ok(_) = strategy() { return Ok(()); }` so each alternative is tried until one succeeds. The same `if let Ok(v) = expr` shape also unwraps-and-binds inline when an error case should simply be skipped, avoiding a full `match`.
+When several fallible approaches should each be attempted in priority order — installing persistence, locating a config, picking a backend — `?` is wrong: it aborts on the first failure. Test each with `.is_ok()` and let `||` short-circuit on the first success. Write `if let Ok(v) = expr` only when you actually *bind* the value (e.g. to skip an error case inline instead of writing a full `match`); discarding the binding with `if let Ok(_) = expr` trips `clippy::redundant_pattern_matching`, which is denied by the verification gate.
 
 ```rust
 // Try each, succeed on the first that works
-if let Ok(_) = install_systemd(&path) { return Ok(()); }
-if let Ok(_) = install_crontab(&path) { return Ok(()); }
+if install_systemd(&path).is_ok() || install_crontab(&path).is_ok() {
+    return Ok(());
+}
 Ok(())
 
-// Skip malformed rows instead of panicking
+// Skip malformed rows instead of panicking — the binding earns the `if let`
 if let Ok(len) = fields[1].parse::<f32>() { println!("{name}, {len}cm"); }
 ```
 
@@ -220,12 +229,17 @@ let f = match File::open("/etc/passwd") {
 
 Enum tuple variants are constructor functions, so `.map_err(MyError::Io)` is shorthand for `.map_err(|e| MyError::Io(e))` — useful before you implement `From` (below).
 
-Use `.as_ref()` to go from `&Option<T>` to `Option<&T>` before a consuming method when the value sits behind a shared reference, otherwise the borrow checker rejects the move:
+Borrow out of an `Option` instead of moving out of it when the value sits behind a shared reference, otherwise the borrow checker rejects the move. `.as_ref()` gives `Option<&T>`; `.as_deref()` goes one step further to `Option<&T::Target>` — `Option<&[u8]>` from an `Option<Vec<u8>>` — which is the borrowed type the callee should be taking anyway.
 
 ```rust
+// Idiomatic
 fn encrypted(&self) -> Vec<u8> {
-    encrypt(self.payload.as_ref().unwrap_or(&vec![])) // no move out of &self
+    // Option<Vec<u8>> -> Option<&[u8]> -> &[u8]; no move out of &self
+    encrypt(self.payload.as_deref().unwrap_or_default())
 }
+
+// Avoid: builds an empty temporary and hands the callee a &Vec<u8>
+encrypt(self.payload.as_ref().unwrap_or(&vec![]))
 ```
 
 ## Build custom error types and let `?` convert them
@@ -255,7 +269,10 @@ fn load() -> Result<String, MyError> {
 }
 ```
 
-**Make error types `Send + Sync + 'static`.** Errors that aren't `Send + Sync` can't cross thread boundaries, can't be wrapped by `std::io::Error`, and can't be type-erased into `Box<dyn Error + Send + Sync>`; the `'static` bound additionally enables `Error::downcast_ref`. So store owned, thread-safe data (`String`, owned values) — never `Rc`, `RefCell`, or borrowed data — in error fields.
+Require `Send + Sync + 'static` when errors cross thread or task boundaries, enter a thread-safe
+report type, or need downcasting. Local synchronous APIs may use errors that borrow input or contain
+thread-local state. Prefer owned error data for public APIs when it improves composability, but do not
+add bounds the actual boundary does not require.
 
 ```rust
 // Idiomatic — String is Send + Sync + 'static
@@ -265,23 +282,32 @@ pub struct MyError { message: String }
 pub struct MyError { context: Rc<String> }
 ```
 
-**Use the right crate for the job:** `thiserror` generates the `Display`/`Error`/`From` boilerplate for **library** error enums without leaking its own types into your public API. `anyhow` provides a dynamic `anyhow::Error` (with backtraces) for **application** code where many library error types must coexist. `Box<dyn Error>` is the std-only equivalent — acceptable in a binary's `main` where the error is only printed, but never in library code: it erases the concrete type so callers can't match on variants.
+**Choose error representation at the boundary:** use a concrete error when callers need to inspect
+variants, stability matters, or recovery differs by cause. `thiserror` can generate the trait
+boilerplate without appearing in the public signature. Use `anyhow` or another report type at an
+application boundary where the caller only records or displays a contextual failure. A boxed
+`dyn Error` is a standard-library option when type erasure is acceptable. These are boundary
+decisions, not a strict library-versus-binary split.
 
 ## Grow the error enum organically and convert at the boundary
 
-Start a new project with a minimal error enum that includes an `Internal(String)` catch-all, then add variants as you actually hit them — guessing thirty variants upfront produces a worse taxonomy than letting the domain reveal them. Crucially, convert upstream errors (database, HTTP client) into your domain error *at their source layer*, e.g. inside the repository method, so service and presentation layers never see `sqlx::Error` and you have a single place to log the translation.
+Start with the failure cases callers must distinguish and add variants as the domain reveals them.
+Translate infrastructure failures at the boundary where their meaning becomes known. Preserve the
+original error as `source` where useful; converting it to a string destroys structured diagnostics.
+Log once at the boundary that has request or operation context, rather than logging and propagating
+the same failure through every layer.
 
 ```rust
-#[derive(thiserror::Error, Debug, Clone)]
+#[derive(thiserror::Error, Debug)]
 pub enum Error {
     #[error("not found")]
     NotFound(String),
     #[error("internal error")]
-    Internal(String), // escape hatch; specialize later
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
-// In the repository method, at the source of the error:
-.map_err(|e| { error!("create_job: {e}"); Error::Internal(e.to_string()) })?
+// At the boundary where the operation's meaning is known:
+.map_err(|e| Error::Internal(Box::new(e)))?
 ```
 
 ## CLI exit and diagnostics
@@ -304,7 +330,7 @@ if let Err(e) = run(config) {
 
 ## Make integer-overflow behavior explicit
 
-Debug builds panic on overflow; release builds silently wrap (two's complement). Relying on either is a latent bug. State the intent with `checked_*` (→ `Option`), `wrapping_*`, `saturating_*`, or `overflowing_*`.
+Integer addition, subtraction and multiplication panic on overflow with checks enabled and wrap with checks disabled (see `references/numeric-boundaries.md`). Relying on either is a latent bug. State the intent with `checked_*` (→ `Option`), `wrapping_*`, `saturating_*`, or `overflowing_*`.
 
 ```rust
 // Idiomatic
@@ -315,17 +341,8 @@ let wrap = a.wrapping_add(b);  // intentional wrap
 let r = a + b; // panics in debug, silently wraps in release
 ```
 
-## Do not use `catch_unwind` as exceptions
+## Panic isolation
 
-`catch_unwind` is not a general exception mechanism: panics may *abort* rather than unwind depending on compiler flags or target (e.g. WebAssembly), and catching one mid-operation can expose inconsistent state. Its only legitimate use is stopping panics from crossing an FFI boundary.
+Use `Result` for expected failures. For isolated jobs, cleanup tests or FFI callbacks, `catch_unwind` can contain an unwinding Rust panic when the surrounding state remains usable. Check captured mutable state, partially committed output and the possibility that dropping the panic payload itself panics. Justify `AssertUnwindSafe` for the specific captures.
 
-```rust
-// Legitimate: FFI boundary only
-let result = std::panic::catch_unwind(|| rust_fn());
-
-// Avoid: treating a panic as a recoverable error
-match std::panic::catch_unwind(|| divide(a, b)) {
-    Ok(x) => x,
-    Err(_) => default,
-}
-```
+An aborting panic cannot be caught. A Rust panic reaching an ordinary non-unwinding C boundary aborts the process. A foreign exception entering Rust through that boundary causes undefined behavior. Translate exceptions on the foreign side. See [FFI contracts](ffi-contracts.md) for unwind-capable ABIs and status translation.

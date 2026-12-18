@@ -6,7 +6,7 @@ Organize Rust code into modules, crates, and workspaces with a deliberately smal
 
 Use Cargo for every real project. It pins dependencies (`Cargo.lock`), drives workspaces, and gives cross-platform reproducibility; bare `rustc` is only for throwaway single files.
 
-- `cargo check` during the edit loop — it skips codegen and is much faster than a full build (often ~20x: 0.12s vs 2.24s on the same change). Reserve `cargo build`/`--release` for shipping or benchmarking (benchmarks are meaningless on a dev build).
+- Use `cargo check` for fast type feedback during development. Verify code generation and linking with a build. Match the deployed profile when measuring production behavior.
 - **Commit `Cargo.lock` for binaries, gitignore it for libraries.** Binaries need byte-for-byte reproducible builds. Downstream consumers ignore a library's lockfile and resolve their own, so committing it only creates a false sense of control.
 - `cargo doc --open` builds and browses docs for your crate *and every transitive dependency* offline — the best way to read an indirect dep's real API. Use `--no-deps` while iterating to skip rebuilding dependency docs.
 - Treat `cargo` as extensible: prefer custom subcommands (`cargo bootimage`, `cargo-binutils`) over bespoke shell scripts wrapping raw `rustc`/`objcopy`, which drift from your actual dependency versions.
@@ -18,6 +18,14 @@ The **edition** (`edition = "2024"` in `Cargo.toml`'s `[package]`) opts a crate 
 - Editions never split the ecosystem and never force you to upgrade — old code keeps compiling on new compilers.
 - Migrate with `cargo fix --edition` then bump the field; the tool rewrites the now-changed idioms (e.g. 2018's uniform paths, 2021's disjoint closure captures) for you.
 - Enable `#![warn(rust_2018_idioms)]` (and successors) to catch pre-edition patterns the migration didn't.
+
+Edition 2024 (Rust 1.85+) changes behaviour, not just syntax. The ones that show up in review:
+
+- `impl Trait` in return position captures **all** in-scope lifetimes; narrow it with `use<…>` (`traits-generics-lifetimes.md`).
+- `if let` temporaries drop before the `else` branch runs, which fixes the classic `if let … = m.lock()` deadlock.
+- Tail-expression temporaries drop before local variables, so `let x = f(&g());` cases that used to compile may need a named binding.
+- `unsafe_op_in_unsafe_fn` is warn-by-default, `unsafe` attributes (`#[unsafe(no_mangle)]`) and `unsafe extern` blocks are required, and references to `static mut` are denied by default (`unsafe-ffi.md`).
+- `gen` is a reserved keyword; `let` chains (`if let Some(x) = a && x > 3`) are available from 1.88 in this edition only.
 
 ## Dependency versioning
 
@@ -50,6 +58,39 @@ replace-with = "vendored-sources"
 [source.vendored-sources]
 directory = "vendor"
 ```
+
+## Encode the lint policy in the repo, not in each command
+
+Cargo's `[lints]` table (1.74+) applies to every invocation — local, CI, and any agent working in the
+tree — so the ruleset stops depending on someone remembering the right flags. Lint *groups* need
+`priority = -1` so individual lints can still override them.
+
+```toml
+# Cargo.toml
+[package]
+rust-version = "1.85"        # MSRV: the compiler contract, checked in CI
+
+[lints.rust]
+unsafe_code = "forbid"       # "deny" if a documented module needs it
+missing_docs = "warn"
+unused_crate_dependencies = "warn"
+
+[lints.clippy]
+all      = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+await_holding_lock = "deny"
+```
+
+In a workspace, define the table once under `[workspace.lints]` and put `[lints] workspace = true` in
+each member. `clippy.toml` carries the settings that aren't lints: `msrv = "1.85"` (so clippy stops
+suggesting newer APIs), `disallowed-methods`, `disallowed-types`.
+
+State the MSRV or don't claim one. `rust-version` makes Cargo refuse to build on an older toolchain
+with a clear message instead of a wall of syntax errors, and it tells any code generator which idioms
+are in bounds — `let else` needs 1.65, `LazyLock` 1.80, `async fn` in traits 1.75, edition 2024
+needs 1.85.
 
 ## Modules and files
 
@@ -160,7 +201,12 @@ pub use self::utils::mix;
 // user code: use art::PrimaryColor;  // not art::kinds::PrimaryColor
 ```
 
-**Re-export any dependency whose types appear unavoidably in your public API** (`pub use rand;`). Otherwise a caller on a semver-incompatible version of that same crate hits an opaque trait-bound mismatch; re-exporting lets them reach the exact version through `your_crate::rand::`. (Prefer the `impl Trait`/newtype escape above when you can avoid exposing the type at all.)
+**Re-export a dependency whose types appear unavoidably in your public API** (`pub use rand;`), as
+recommended by *Effective Rust* item 24. Otherwise a caller using an incompatible version of that
+crate may face two distinct types with the same name. The re-export gives callers a stable path to
+your exact dependency version. Prefer a local newtype, local trait, or suitably bounded opaque return
+when exposing the dependency is unnecessary; a re-export acknowledges coupling rather than removing
+it.
 
 ## Semantic versioning
 
@@ -246,7 +292,7 @@ Enable `#![deny(rustdoc::broken_intra_doc_links)]` and check rendered output wit
 
 ## Workspaces
 
-Use a workspace for multiple crates that evolve together — they share one `Cargo.lock` and target dir, guaranteeing version-consistent members and enabling incremental, per-crate recompilation. Splitting a monolith into focused crates is itself a build-speed win: incremental compilation operates at the crate boundary, so a single giant crate recompiles wholesale on any change. Membership grants no implicit dependencies: each crate must still list everything it uses in its own `Cargo.toml`.
+A workspace shares a lockfile and target directory by default. Each member still declares its own dependencies. Splitting a crate can change incremental build costs and parallelism. Measure representative edits and clean builds before restructuring.
 
 ```toml
 # top-level Cargo.toml
@@ -265,9 +311,16 @@ add_one = { path = "../add_one" }
 
 ## Layered application architecture
 
-For larger apps, structure code into layers (Presentation → Services → Entities → Repository → Drivers) where each layer talks only to its neighbours and business rules live solely in Services. Change then stays localized, and Services become testable independent of HTTP, DB, or external APIs.
+For a service, keep the composition root separate from reusable application code: a small binary
+loads configuration, constructs dependencies, and starts the runtime; library modules implement
+routes, domain rules, and integrations. Keep domain validation independent of HTTP and database
+types so it can be tested directly and reused across entrypoints. Choose modules around change and
+ownership boundaries rather than enforcing one fixed layer diagram.
 
-**Put the database pool on the Service, not the Repository.** A multi-step atomic write needs one transaction spanning several repo calls; if the pool is trapped inside the Repository there is no clean way to thread a single transaction across them.
+Place transaction ownership at the operation that knows the atomic business boundary. That may be
+an application service, a unit-of-work abstraction, or a repository method. Avoid an interface that
+makes a required multi-step transaction impossible or leaks a database transaction through the
+entire domain model.
 
 ```rust
 pub struct Service { repo: Repository, db: Pool<Postgres> }
@@ -281,13 +334,16 @@ impl Service {
 }
 ```
 
-For async apps prefer **sqlx** over diesel: diesel's synchronous API blocks the executor in an async context, while sqlx is async, maps results type-safely, and checks queries against the live schema at compile time.
+Choose a database crate from query style, async/runtime integration, supported databases, migration
+workflow, compile-time checking, and team familiarity. If an operation blocks, isolate it from async
+executor threads with the library's async support or a bounded blocking pool. Do not encode one
+book's `sqlx` choice as a general Rust requirement.
 
 ## Macros and crate types
 
 - Annotate a `macro_rules!` macro meant for external use with `#[macro_export]` (also hoists it to the crate root); without it the macro stays crate-private.
 - Procedural macros need a dedicated crate with `proc-macro = true`. Follow the `foo` / `foo_derive` companion-crate convention so users can depend on `foo` without pulling in the derive machinery.
-- **For C/native bindings, split raw FFI into a `<lib>-sys` crate and the safe wrapper into a separate crate that depends on it.** The `links` key forbids two crates linking the same native library in one build; without the split, any bindgen regeneration forces a simultaneous major bump of bindings *and* wrapper, dragging the whole ecosystem along.
+- **For native bindings**, isolate raw declarations in a private module or a shared `-sys` crate. Cargo permits only one package per `links` value in a dependency graph. Check native version, target, header configuration and linking separately from the safe wrapper. See [FFI contracts](ffi-contracts.md).
 
 ## Conditional compilation and cross-platform
 
@@ -322,27 +378,28 @@ image = "my_image:tag"
 
 ## Build profiles
 
-Override only what you need in profiles rather than changing defaults. Toggle dev-vs-release code with `#[cfg(debug_assertions)]` (true for `cargo build`, false for `--release`) instead of consumer-facing features.
-
-**For size-minimized standalone binaries**, combine these — each contributes independently (smaller code, cross-crate dead-code elimination, maximal inlining, no unwinding machinery). Use `cargo-bloat` to find which crates dominate size.
-
-```toml
-[profile.release]
-opt-level = "z"      # size over speed
-lto = true           # cross-crate dead-code elimination
-codegen-units = 1    # maximal cross-function optimization
-panic = "abort"      # drop unwinding machinery
-```
+Select a build profile that matches the intended deployment. `cfg(debug_assertions)` reflects the configured flag. Profiles can override the default. Measure changes to optimization level, LTO, codegen units, debug information and stripping separately. A smaller artifact can take longer to build or run. A panic strategy change affects cleanup and foreign boundaries. See [Performance](performance.md).
 
 ## `no_std`
 
-Many `std` items just re-export `core`/`alloc`, so migration is cheap, but the only reliable guard is a cross-compile CI step (`cargo build --target thumbv6m-none-eabi`). With heap, swap `HashMap`/`HashSet` (std-only, need OS entropy) for `BTreeMap`/`BTreeSet` (in `alloc`); in tight-memory contexts, `try_reserve` before pushing to a `Vec` to handle OOM without aborting.
+Compile for the actual target and check runtime support. With `alloc` and an appropriate allocator, collections such as `Vec` and `BTreeMap` are available. Bound the total live set and consider caller-provided slices or fixed capacities. `try_reserve` covers one collection's reported reservation failure. Audit nested allocations, later growth and the runtime failure policy. See [Memory allocation](memory-allocation.md).
 
 ## CI gates
 
 Make these build-breaking so reviewers never police trivia, and run them on every push on a clean machine — manual local runs break focus and miss optimization-only bugs:
 
 - `cargo fmt --check`, `cargo clippy -- -Dwarnings`, `cargo check`, `cargo test --all`, and a `cargo build --release`. Clippy catches non-idiomatic patterns the compiler accepts (e.g. a hardcoded `3.1415` instead of `std::f64::consts::PI`).
+- `cargo hack --feature-powerset check` — `--all-features` alone never builds a crate the way a
+  downstream user with one feature does, so feature-gating bugs (`use` behind the wrong `cfg`,
+  a type only defined under `serde`) ship undetected.
+- `cargo semver-checks` on release PRs for libraries: it mechanically catches the breaking changes
+  the semver rules above describe, which review reliably misses.
+- `cargo deny check` (licenses, duplicate versions, advisories) or `cargo audit` for the
+  RustSec database; `cargo vet`/`cargo supply-chain` when the dependency tree needs provenance.
+- Run Miri on supported Rust paths and link real native calls in separate integration tests. See [Testing](testing.md).
+- `cargo doc --no-deps` with `RUSTDOCFLAGS="-D warnings"` so broken intra-doc links fail the build.
+- `cargo nextest run` if the suite is large: process-per-test isolation, faster, and it reports
+  flaky retries.
 - Pin the toolchain via `rust-toolchain.toml` (`channel = "1.70"`, not `"stable"`) so upgrades are explicit, reviewable changes.
 - If you claim an MSRV, test on that exact version — an unverified MSRV silently rots.
 - Build every meaningful feature combination (`--no-default-features`, `--all-features`), not just defaults.

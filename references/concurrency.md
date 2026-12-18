@@ -1,10 +1,10 @@
 # Concurrency
 
-Write data-race-free concurrent Rust: threads, `Send`/`Sync`, channels, and lock discipline that the compiler enforces.
+Decide who owns each write, when results become visible and how workers finish. Follow [Shared state](shared-state.md) before choosing a lock or adding Arc clones.
 
 ## Spawning threads
 
-`thread::spawn` requires its closure to be `'static`, because the new thread may outlive the scope that created it. Borrowing local data into it is rejected; use a `move` closure to transfer ownership of captured values into the thread, which also satisfies `Send`.
+`thread::spawn` requires its closure to be `'static`, because the new thread may outlive the scope that created it. Borrowing local data into it is rejected; use a `move` closure to transfer ownership of captured values into the thread, then check `Send` independently. Moving an `Rc` fails that bound. Moving a short borrow preserves its lifetime.
 
 ```rust
 // Idiomatic
@@ -31,18 +31,25 @@ To join a `Vec<JoinHandle>`, iterate by value (`for h in handles`) or drain with
 When threads provably won't outlive the current scope, use `thread::scope` instead of `spawn` + `move` + manual `join`. Scoped threads carry no `'static` bound, so they can borrow local variables by reference, and every unjoined thread is automatically joined when the scope closes — no leaked handles, no forced ownership transfer. The borrow checker still applies inside the scope: concurrent shared (`&`) borrows of unmodified data are allowed, but two threads taking `&mut` to the same local is a compile error.
 
 ```rust
-let data = vec![1, 2, 3];
+let data: Vec<i32> = (1..=3).collect();
 thread::scope(|s| {
     s.spawn(|| println!("len {}", data.len()));
     s.spawn(|| data.iter().sum::<i32>());
 });
 ```
 
-Keep thread counts at or below the physical core count for CPU-bound work. Threads are not free: each consumes memory and invalidates caches on every context switch, so a spin-loop workload scales near-linearly up to core count and then degrades sharply. Spawning one thread per work item when items number in the thousands is a pessimization — use a fixed-size pool sized to `num_cpus::get()` (or rayon).
+Bound CPU worker counts and measure throughput on the target workload. The best count depends on
+simultaneous multithreading, blocking, memory bandwidth, and the scheduler; physical-core count is
+a starting hypothesis, not a rule. Avoid one OS thread per work item. Prefer Rayon or a bounded
+pool and benchmark representative work before fixing a pool size.
 
 ## Message passing
 
-Prefer channels (`std::sync::mpsc`) over shared state where you can. Rust eliminates data races but **not** deadlocks; channels sidestep shared-lock ordering entirely, which is the usual deadlock source. Even when state must be shared, reach for a channel before `Arc<Mutex<T>>` for producer-consumer patterns: it eliminates the lock and its contention entirely.
+Use channels when ownership can move between producers and consumers; use shared state when several
+operations must observe or update one coherent value. Channels can simplify application-level lock
+ordering, but their implementations still synchronize and can block or contend. Choose from the
+communication shape, back-pressure needs, shutdown behavior, and required consistency rather than
+treating either channels or `Arc<Mutex<T>>` as universally preferable.
 
 `send` takes ownership of its argument, so using the value afterward is a compile-time use-after-move error — exactly the guarantee that prevents the receiver and sender touching the same value concurrently.
 
@@ -82,29 +89,31 @@ match rx.recv().unwrap() {
 
 Signal shutdown with a dedicated message, not a side-channel `AtomicBool` polled in a busy loop. A poison-pill (one `Shutdown` per worker, or dropping the sender so `recv()` returns `Err`) flows through the same channel, preserving ordering and giving deterministic exit. Dropping the sender is idiomatic when you have one consumer; a per-worker sentinel makes intent explicit when you have many.
 
-When workers return results out of order, pre-allocate the result vector and write by index (`results[i] = v`) rather than `push`-ing, which preserves positional correctness with no sort step.
+For out-of-order results, an aggregator can use initialized `Option<T>` slots and validated indices to preserve order. `Vec::with_capacity(n)` alone creates no indexable slots. Account for missing, repeated and failed results. Bound pending output in bytes as well as by item count. See [Memory allocation](memory-allocation.md).
 
 ## Shared state: Arc and Mutex
 
-Share ownership across threads with `Arc<T>`, not `Rc<T>`. `Rc` updates its count non-atomically and is not `Send`; `Arc` uses atomic counts and is `Send`. For shared *mutable* state use `Arc<Mutex<T>>`, the thread-safe analogue of `Rc<RefCell<T>>` — `RefCell` is not `Sync` because its runtime borrow checks are not thread-safe.
+For temporary access, use a shared borrow in a scope. For independent ownership across threads, `Arc<T>` generally requires `T: Send + Sync`. The reference count protects the lifetime of the value. Check the contents' access rules independently. Give each worker its own mutable state where possible.
+
+For an exact total needed only after completion, let workers return partial results and merge after joining. For in-place processing, `chunks_mut` can give workers disjoint slices. See the [comparison program](../evals/sharing.rs). The following mutex demonstrates a protected update. A one-off result can also be returned directly by the worker.
 
 ```rust
 // Multi-threaded shared mutability
 let counter = Arc::new(Mutex::new(0));
 let c2 = Arc::clone(&counter);
-thread::spawn(move || *c2.lock().unwrap() += 1);
+thread::spawn(move || *c2.lock().unwrap() += 1).join().unwrap();
 
 // Single-threaded shared mutability
 let v = Rc::new(RefCell::new(vec![]));
 ```
 
-Don't mix the two families: `Rc`/`RefCell` are not `Send`/`Sync`, so the compiler stops them at thread boundaries. Pay the `Arc`/`Mutex` synchronization cost only when you actually cross threads. The compiler enforces this: trying to mutate a captured plain variable from two threads is a compile error (E0499/E0502), not a runtime race — `Arc<Mutex<T>>` is how you make the shared mutation legal.
+An owned `RefCell<T>` can move to another thread when T is Send. It cannot be shared via `&RefCell<T>` across threads. For guard bounds and handoff, see `references/locks-and-lifetimes.md`.
 
 Avoid `static mut`; reading or writing it needs `unsafe` and races under concurrent access. Use a `static COUNTER: Mutex<u32> = Mutex::new(0)` or an atomic instead.
 
 ## Lock discipline
 
-`Mutex<T>` wraps the data rather than sitting beside it, so the only way to reach the inner value is to `lock()` first; the returned `MutexGuard` releases the lock via `Drop` when it goes out of scope. Exploit that scope to hold locks for as little time as possible — long critical sections increase contention.
+A shared `Mutex<T>` protects an invariant while its guard is held. Limit guard lifetime to the operations that must stay together. With exclusive `&mut Mutex<T>`, consider `get_mut` and handle poisoning. With ownership, `into_inner` can recover the value. Neither requires acquiring a shared guard.
 
 ```rust
 // Idiomatic — guard dropped at the inner brace, before unrelated work
@@ -136,8 +145,8 @@ while let Ok(job) = receiver.lock().unwrap().recv() {
 
 Further deadlock-avoidance rules:
 
-- **Never call arbitrary closures or external code while holding a lock**, and never return a `MutexGuard` to a caller. Both hand control of lock lifetime to code that may re-enter the same lock.
-- **Group data that must stay consistent under one `Mutex`**, not several. Separate locks on coupled data invite lock-inversion deadlocks and TOCTOU inconsistencies.
+- Release guards before unrelated callbacks, waits or expensive operations. If a public API intentionally lends a guard, document the critical section, lock order and reentrancy rules.
+- Protect a coupled update with one transaction, such as a short mutex or a single owning task. Keep unrelated immutable data and independently owned work outside that critical section.
 
 ```rust
 // Idiomatic
@@ -149,27 +158,65 @@ struct GameServer {
 }
 ```
 
-**Mutex poisoning:** a `Mutex` poisons itself if a thread panics while holding the guard, signaling possibly-inconsistent data. `.lock().unwrap()` then re-panics — fine when you want failure to propagate. To recover deliberately, match the `Err` and call `poisoned.into_inner()`.
+**Mutex poisoning.** Treat a poisoned standard mutex as a warning about inconsistent state. `into_inner()` recovers the guard without repairing the data. Validate or restore invariants before reuse. Poisoning can be skipped and cannot underpin safety.
+
+## Waiting without spinning: `Condvar` and parking
+
+A thread that waits by re-locking a `Mutex` in a loop burns a core and starves the thread it is
+waiting on. `Condvar` puts the waiter to sleep and releases the mutex atomically, so the notifier
+can actually make progress.
+
+```rust
+// Idiomatic — sleeps until notified; the closure re-checks on every wake
+let (lock, cvar) = &*shared;
+let mut queue = lock.lock().expect("queue mutex poisoned");
+queue = cvar.wait_while(queue, |q| q.is_empty()).expect("queue mutex poisoned");
+let job = queue.pop_front();
+
+// Avoid — burns CPU and holds the lock most of the time
+loop {
+    if let Some(job) = lock.lock().unwrap().pop_front() { break job; }
+}
+```
+
+Always re-check the condition after waking (`wait_while` does it for you): wakeups can be spurious,
+and another thread may have taken the item first. `notify_one` for a work queue where any waiter will
+do, `notify_all` for a state change everyone must observe. Parking stores at most one wake token per
+thread. Multiple unpark calls can coalesce and park can return spuriously. Keep a separate predicate,
+loop on it, and account for other code consuming the token. A timeout alone cannot fix a lost wake.
 
 ## Atomics and memory ordering
 
-For a plain shared counter or flag, reach for `std::sync::atomic` (`AtomicUsize`, `AtomicBool`, …) before `Mutex` — no lock overhead, no deadlock risk.
+Use `std::sync::atomic` for state whose complete invariant fits an atomic operation, such as an
+independent metric or a one-word state machine. Use a lock when multiple fields or multiple steps
+must change together. A flag that publishes other data is a synchronization protocol, not a
+"plain flag", and its ordering must make those writes visible.
 
 ```rust
 let counter = Arc::new(AtomicUsize::new(0));
-counter.fetch_add(1, Ordering::SeqCst);
+counter.fetch_add(1, Ordering::Relaxed); // only the numeric total matters
 ```
 
-Default to `Ordering::SeqCst` when unsure; it is the strongest and easiest to reason about. Relax only after proving correctness — a wrong relaxation is a data race, and weaker orderings only help on weakly-ordered hardware. When you do relax, pair `Acquire` on acquisition with `Release` on release of the same location so the happens-before relationship (all writes before the `Release` are visible after the `Acquire`) holds. `Relaxed` is appropriate for commutative metrics and an `Arc`-style refcount increment, but a lock release with `Relaxed` is wrong — another thread may never see the lock as held.
+Do not choose an ordering by trying progressively stronger variants until a test passes. If the
+protocol is not understood, use a mutex, channel, or established synchronization primitive. In
+low-level atomic code, first write down the required happens-before edges and then select the weakest
+ordering that establishes them. `SeqCst` adds a single global order for sequentially consistent
+operations; it does not create a missing synchronization edge. A Release operation publishes earlier
+writes only to an Acquire operation that observes that release or its release sequence.
 
-Prefer dedicated fetch methods (`fetch_add`, `fetch_sub`, …) over a `compare_exchange` loop for commutative updates: they never fail, avoid retry overhead, and map to dedicated instructions that scale better under contention.
+An incorrect ordering can produce stale or logically impossible results. It becomes undefined
+behavior when the broken protocol permits conflicting non-atomic accesses without a happens-before
+relationship. `Relaxed` is suitable when only the atomic value matters, such as an approximate
+metric; it does not publish separate data.
 
-Use `compare_exchange` rather than a separate `load` then `store` to avoid a TOCTOU window where another thread mutates the value between the two operations. Inside a retry loop, prefer `compare_exchange_weak`: on architectures lacking native CAS (e.g. ARM), the strong variant internally loops to mask spurious failures, so a strong CAS inside your own loop is a loop-in-a-loop. `_weak` delegates the spurious case to your outer loop for tighter codegen.
+Prefer a dedicated fetch operation when it exactly matches the update. Hardware may implement it with retries. For bounded counters and publication see `references/atomic-protocols.md`.
+
+Use compare-and-exchange for a conditional atomic update. Weak CAS may fail spuriously. Retry it only where the loop handles that case.
 
 ```rust
 // Idiomatic — single atomic check-and-set, weak inside the retry loop.
 // Acquire on success pairs with the Release in unlock(); the failure
-// ordering can be Relaxed since a failed CAS synchronizes with nothing.
+// ordering can be Relaxed here because failure only retries and never reads protected data.
 loop {
     match lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed) {
         Ok(_) => break,
@@ -184,74 +231,53 @@ while lock.load(Ordering::Acquire) {}
 lock.store(true, Ordering::Release);
 ```
 
-Start simple (coarse locks, channels, `SeqCst`) and only hand-roll lock-free structures after a benchmark proves the standard primitives are the bottleneck. Premature lock-splitting introduces correctness bugs without measurable benefit; channels and stdlib locks are already heavily optimized.
+An atomic spin loop implementing mutual exclusion is still a lock. Test whether ownership or partitioning can eliminate the shared update first. When coordination remains, prefer a standard primitive with the required semantics. A custom algorithm also needs a progress argument, a lifetime proof and measurements. See [Shared state](shared-state.md).
+
+**Watch for false sharing.** Independent writes to one cache line can cause cache traffic between cores. Compare per-worker accumulation and padding against a shared counter on the target workload.
+
+```rust
+// Idiomatic — per-thread accumulation, one merge at the end
+let total: u64 = handles.into_iter().map(|h| h.join().expect("worker panicked")).sum();
+
+// Avoid — every increment invalidates the other threads' cache line
+counters[thread_id].fetch_add(1, Ordering::Relaxed);
+```
+
+**Prove ordering choices, don't guess them.** `SeqCst` is not a correctness argument: it can hide
+which happens-before edge the protocol relies on, and it does not make a missing edge appear.
+When you relax, write the pairing down in a comment (`// Release here pairs with the Acquire in
+pop()`). Use Loom to model the small protocol and Miri to detect undefined behavior exercised by
+tests; neither tool replaces the proof.
+`fetch_update` expresses a read-modify-write loop without hand-rolling `compare_exchange_weak`.
 
 ## Testing and debugging concurrent code
 
-Don't try to flush out races by running a test ten thousand times in a loop — rare interleavings may never appear. Use **Loom**: substitute `loom::sync` / `loom::thread` in tests and Loom exhaustively replays every valid interleaving at synchronization points, guaranteeing coverage of all orderings.
+Don't try to flush out races only by running a test ten thousand times; rare interleavings may never
+appear. Loom deterministically explores executions that are visible through its replacement sync,
+atomic, and thread types. Keep models small and assert the invariant under `loom::model`. Operations
+hidden in ordinary `std` types are invisible to Loom, large models may require bounds, and Loom
+cannot represent every behavior allowed by relaxed ordering. Report a passing model with those
+limits rather than as proof of every possible execution.
 
 Don't debug with `println!`. Each call acquires the stdout `Mutex`, adding a synchronization point that can mask the very race you are chasing (a Heisenbug). Use `tracing` or a per-thread in-memory ring buffer instead.
 
 ## Data parallelism with rayon
 
-For data-parallel workloads, prefer rayon's parallel iterators over manual thread spawning or a hand-built threadpool with channels. Rayon handles synchronization and load-balancing for you and is guaranteed never to introduce data races (it relies on `Send`/`Sync`). Once code is in functional `map`/`collect` style, parallelizing is a one-word change: `iter()` → `par_iter()`.
+For data-parallel work, compare a sequential baseline, disjoint scoped workers and a suitable thread pool. Rayon can split work across its pool. Check whether iteration order, error selection and any shared side effects remain acceptable.
 
 ```rust
 use rayon::prelude::*;
 let results: Vec<_> = items.into_par_iter().map(process).collect();
 ```
 
-An imperative `for` loop with a `push` accumulator cannot be handed to rayon — refactor to functional style first. Size a custom pool to cores via `ThreadPoolBuilder::new().num_threads(num_cpus::get())`.
+Use independent output regions or per-worker accumulation followed by a merge. Bound parallelism and measure scheduling, shared cache traffic and temporary memory. Avoid serializing the inner step through a shared vector behind a mutex.
 
 ## Async/await
 
-Async suits I/O-bound work; threads (or rayon) suit CPU-bound work. An async task costs ~0.3 µs to create and ~0.2 µs to switch versus ~17 µs and ~1.7 µs for an OS thread, so for code dominated by waiting, async wins decisively. CPU-bound code cannot yield to the event loop, so run it on threads to avoid starving other tasks.
-
-**Never block the executor thread.** An async runtime multiplexes many tasks onto a few threads; any blocking call (a syscall, `std::thread::sleep`, a tight compute loop, even a few-millisecond `bcrypt`/regex/hash) stalls *every* task on that thread. The practical ceiling is ~10–100 µs; beyond that, offload. Blocking the event loop turns a handful of requests into a denial of service.
-
-```rust
-// Idiomatic — offload blocking/CPU work, await the result
-let hash = tokio::task::spawn_blocking(move || verify_password(&pw, &h)).await?;
-let now = tokio::time::sleep(dur).await; // async sleep yields the task
-
-// Avoid — pins the executor thread, starves all other tasks
-async fn handler() {
-    std::thread::sleep(Duration::from_secs(1));
-    let ok = verify_password(&pw, &h); // blocking CPU work inline
-}
-```
-
-**Spawn independent tasks; don't await them serially.** Awaiting a sub-future inline runs work one item at a time. `tokio::spawn` makes each unit a separate task the runtime can run concurrently — and in parallel across threads if the future is `Send`.
-
-```rust
-// Idiomatic — each connection is its own task
-while let Ok((stream, _)) = listener.accept().await {
-    tokio::spawn(handle_client(stream));
-}
-
-// Avoid — one connection handled at a time
-while let Ok((stream, _)) = listener.accept().await {
-    handle_client(stream).await?;
-}
-```
-
-**Always bound concurrency.** Replace worker-pool boilerplate with stream combinators: `buffer_unordered(n)` / `for_each_concurrent(n, …)` drive up to `n` futures at once and apply back-pressure, where unbounded `spawn`-per-item exhausts file descriptors, sockets, and memory.
-
-```rust
-stream::iter(jobs)
-    .map(process)
-    .buffer_unordered(limit)
-    .collect::<Vec<_>>()
-    .await
-```
-
-Choose the channel type by pattern: `oneshot` for a single result, `mpsc` for a work queue, `broadcast` for pub/sub fan-out, `watch` for latest-value state. When a bounded `mpsc` producer can block on a full channel, spawn it in its own task so it never starves the consumer that should be draining it.
-
-Use async-aware synchronization inside futures. A `tokio::sync::Mutex` suspends the *task* rather than the thread, so holding it across an `.await` doesn't block the executor — a `std::sync::Mutex` guard held across `.await` does. Wrap a `!Send` or `&mut self` async client (e.g. a WebDriver handle) in a `tokio::sync::Mutex` to share it across tasks, locking only for the mutable borrow's duration. For simple shared scalars, an `Arc<Atomic*>` beats `Arc<Mutex<scalar>>`. Use `tokio::sync::Barrier` to wait for a fixed set of tasks to all reach a point (Go's `WaitGroup`).
-
-**Runtime hygiene.** Use `#[tokio::main]`; know it expands to building a runtime and calling `block_on`. Pick `flavor = "multi_thread"` for servers so the work-stealing scheduler uses all cores. Libraries must **not** start a runtime internally — let the caller own it. Never mix runtimes (tokio + async-std) in one binary; their I/O drivers, timers, and schedulers are not interoperable and produce panics or silent misbehavior. Wire `tokio::signal::ctrl_c()` into graceful shutdown (e.g. `bind_with_graceful_shutdown`) so in-flight requests drain before exit.
-
-**The `Future` contract.** When `poll` returns `Poll::Pending`, it must have arranged for the `Waker` from the `Context` to be called when progress is possible (e.g. `self.shared.waker.register(cx.waker())`). Returning `Pending` without registering a waker deadlocks the task forever. `poll` takes `Pin<&mut Self>`; do not poll a future again after it returns `Poll::Ready` (it may panic). If you need to poll past completion, wrap it with `FutureExt::fuse()` and check `is_terminated()`.
+Async is I/O-bound concurrency and has its own failure modes — cancellation safety, blocking the
+executor, locks held across `.await`, `Send` bounds on trait futures. See `references/async.md`.
+The short version: async tasks for waiting, threads or rayon for computing, and never mix the two on
+one thread.
 
 ## Signal handlers
 
@@ -290,30 +316,33 @@ for id in 0..size {
 }
 ```
 
-For graceful shutdown, **match on `recv()`** in the worker (`Ok(job) => job()`, `Err(_) => break`) instead of `unwrap`-ing, then **drop the sender before joining** so blocked `recv()` calls return `Err` and the threads can exit; otherwise `join()` deadlocks.
+Receive into a local variable inside a block so the guard drops before matching and running a job. Close every sender before joining workers. Join from a supervisor outside the pool and report worker failures through explicit shutdown. Avoid panicking during Drop.
 
 ```rust
-fn drop(&mut self) {
-    drop(self.sender.take()); // close channel so recv() errors
+fn shutdown(mut self) -> thread::Result<()> {
+    drop(self.sender.take());
+    let mut result = Ok(());
     for worker in &mut self.workers {
-        if let Some(t) = worker.thread.take() { t.join().unwrap(); }
+        if let Some(t) = worker.thread.take() {
+            result = result.and(t.join());
+        }
     }
+    result
 }
 ```
 
 ## Implementing Send and Sync (unsafe)
 
-`Send` and `Sync` are auto-derived from a type's components; let composition do the work. Hand-implementing them is `unsafe` and an incorrect impl is undefined behavior — only do it in low-level code (e.g. a custom collection holding raw pointers), and mirror the bounds of the stdlib type you imitate.
+Let the compiler derive `Send` and `Sync` from the fields when possible. An unjustified manual implementation can let safe code cause undefined behavior. Prove transfer and final destruction on another thread for `Send`, and all uses through shared references across threads for `Sync`. Check each generic bound and the foreign library's thread and callback rules. See [FFI contracts](ffi-contracts.md).
 
 ```rust
-// Idiomatic — bounded on T, mirroring Box/Arc
-unsafe impl<T: Send + Sync> Send for MyArc<T> {}
-unsafe impl<T: Send + Sync> Sync for MyArc<T> {}
-
-// Avoid — unconditional impl lets MyArc<Rc<T>> cross threads → data race
-unsafe impl<T> Send for MyArc<T> {}
+// Required bounds for the standard Arc with its default allocator.
+fn require_send_sync<T: Send + Sync>() {}
+fn check_arc<T: Send + Sync>() {
+    require_send_sync::<std::sync::Arc<T>>();
+}
 ```
 
-In custom collections, store owned heap pointers as `NonNull<T>` rather than `*mut T`: raw pointers are neither `Send` nor `Sync` (blocking your type even when `T` is safe) and lack covariance and the null-pointer optimization. Then add the bounded `unsafe impl`s above.
+`NonNull<T>` encodes non-nullness and is covariant in T. Like raw pointers it implements neither Send nor Sync automatically. Check variance, aliasing, destruction and ownership independently before adding any unsafe implementation.
 
-When hand-writing an `Arc`-like type, use `Relaxed` for clone (increment only, no data accessed), and `Release` on the `Drop` decrement plus an `Acquire` fence on the final drop so the destroying thread sees every prior write. Guard against refcount overflow: if a count nears `isize::MAX` (reachable by leaking via `mem::forget`), `process::abort()` — silent `usize` wraparound causes premature free and use-after-free.
+For reference counts, prove overflow prevention, last-drop ordering and weak upgrades together. See `references/locks-and-lifetimes.md` before implementing a custom pointer.

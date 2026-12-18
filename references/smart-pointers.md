@@ -6,22 +6,26 @@ Choosing Box, Rc/Arc, RefCell/Cell, Weak, Deref, and Drop to model ownership, sh
 
 Pick the lightest type that expresses your real ownership and mutability needs. Default to single ownership and compile-time borrow checking; add sharing and interior mutability only when the data structure genuinely requires them.
 
-- `Box<T>` — single owner, heap allocation, compile-time borrow checks, zero overhead.
-- `Rc<T>` — shared ownership, single-threaded, immutable access only.
+- `Box<T>` gives a single owner and indirection, typically with a heap allocation.
+- `Rc<T>` gives shared ownership on one thread. Shared handles give shared access.
 - `Arc<T>` — shared ownership across threads (atomic refcount).
-- `RefCell<T>` / `Cell<T>` — interior mutability with runtime checks, single-threaded.
+- `RefCell<T>` uses runtime borrow tracking. `Cell<T>` supports replacement and copying through shared access without borrow guards. Both are single-threaded for shared access.
 - `Mutex<T>` / `RwLock<T>` — interior mutability across threads.
 - `Weak<T>` — non-owning reference that breaks cycles.
 
-Common compositions: `Rc<RefCell<T>>` for shared mutable data in one thread; `Arc<Mutex<T>>` (or `Arc<RwLock<T>>` when reads dominate) for the multi-threaded equivalent. `Rc`/`RefCell` are not `Send`/`Sync`, so the compiler rejects them across threads — choose `Arc`/`Mutex` up front to avoid a costly refactor. Prefer `Rc` over `Arc` when you stay single-threaded: `Arc` pays for atomic increments on every clone that `Rc` does not.
+Common compositions: `Rc<RefCell<T>>` can represent shared ownership of an independently useful,
+single-threaded object; `Arc<Mutex<T>>` is a thread-safe counterpart when shared mutation is truly
+required. They are usually a poor representation of graph topology: each traversal then pays
+reference-count and runtime-borrow costs, mutation becomes re-entrant and panic-prone, and cycles
+complicate lifetime reasoning. For graph-shaped data, read `arena-graphs.md` first.
 
-A reference-counted pointer is also the idiomatic alternative to threading lifetime parameters through every signature. When data must outlive a scope or have several owners, `Rc`/`Arc` expresses that intent and lets the compiler enforce safety, rather than contorting APIs with `fn process<'a>(c: &'a Config, s: &'a mut State<'a>)`.
+Use reference counting when several owners need the same allocation. If a method holds a borrow too long, first separate its receiver lifetime from any stored references. See [Lifetime design](lifetime-design.md).
 
 The nesting order encodes meaning precisely: `Rc<RefCell<Vec<T>>>` shares one mutable vector; `Rc<Vec<RefCell<T>>>` shares a fixed vector whose elements mutate independently. Choose the layout that matches the invariant you want.
 
 ## Box: heap allocation and known size
 
-Use `Box<T>` to give a recursive type a known size, or to move a value to the heap so it can outlive the current scope. A `Box` is a fixed-size pointer regardless of what it points to, which breaks the infinite-size cycle in self-referential enums.
+`Box<T>` provides owned indirection, which gives recursive nodes a finite size. A Box can move between owners while the allocation stays put. Boxing a reference preserves its original lifetime.
 
 ```rust
 // Idiomatic: pointer indirection gives the type a finite size
@@ -39,7 +43,7 @@ enum List {
 
 ### Box::leak for program-lifetime values
 
-Use `Box::leak` to turn a heap allocation into a `&'static T` without unsafe code, for read-only config or lookup tables that must outlive every scope. This suits values you cannot compute in a `const`/`static` initializer. The allocation is never freed, so leak exactly once at startup — not per request.
+Prefer an owner, `OnceLock` or `LazyLock` for long-lived state. `Box::leak` intentionally gives up automatic deallocation and cannot extend the life of borrowed data inside the allocation. A static view is possible only when the contents can live that long. Reserve this choice for a documented program-lifetime allocation.
 
 ```rust
 let config: &'static Config = Box::leak(Box::new(load_config()));
@@ -47,7 +51,7 @@ let config: &'static Config = Box::leak(Box::new(load_config()));
 
 ### Box::pin for oversized async futures
 
-An async state machine accumulates all state live across its await points, including awaited sub-futures, so a deep future can be kilobytes that get `memcpy`'d on every move through structs and call sites. If a profile shows that copying dominates, `Box::pin` the future so only the pointer moves, trading one allocation for the copies. Measure first — do not box reflexively.
+An async future stores state needed across suspension points. Check the concrete size and number of live instances. A source-level move need not generate a physical copy. Try reducing live state before boxing. `Box::pin` adds indirection and usually allocates, while erasing the type behind `dyn Future` is a separate choice. See [Memory allocation](memory-allocation.md).
 
 ```rust
 let f: Pin<Box<dyn Future<Output = ()>>> = Box::pin(large_async_fn());
@@ -56,7 +60,7 @@ f.await;
 
 ## Interior mutability: prefer compile-time checks
 
-`RefCell<T>` (and `Cell<T>`) move borrow enforcement to runtime, so a double `borrow_mut()` panics instead of failing to compile. Treat them as a targeted tool, not a default — reflexive `Rc<RefCell<T>>` everywhere trades away Rust's core aliasing guarantees and hides bugs until runtime. Where you can restructure data so one collection owns values and another indexes by key, prefer that.
+`RefCell<T>` tracks borrows at runtime. Overlapping mutable borrows panic with `borrow_mut` or return an error with `try_borrow_mut`. `Cell<T>` avoids loaning out the contents through a shared reference. It supports replacement and copying out Copy values. Neither type is Sync. Prefer ordinary borrowing when it fits.
 
 The legitimate use is when a trait forces `&self` but the implementation must record state — for example mock objects:
 
@@ -72,7 +76,7 @@ impl Messenger for MockMessenger {
 }
 ```
 
-`Rc`/`Arc` only hand out shared `&T`, so mutating shared data *requires* an interior-mutability cell inside — `shared.push(1)` on an `Rc<Vec<_>>` will not compile. The composition runs two runtime mechanisms (refcount plus borrow/lock), so you pay the cost twice; know that before reaching for it.
+When an Rc or Arc is unique, `get_mut` can provide exclusive access. `make_mut` supports copy-on-write when the type permits it. Use an interior mutability primitive only when other shared owners really need to see the same mutation.
 
 ```rust
 let value = Rc::new(RefCell::new(5));
@@ -98,7 +102,7 @@ That said, do not contort signatures with many lifetime parameters just to avoid
 
 ## Rc/Arc: shared ownership and clone semantics
 
-Call the associated function `Rc::clone(&a)` (or `Arc::clone`) rather than `a.clone()`. It only increments the reference count — cheap, not a deep copy — and the explicit form signals that during a performance audit.
+`Rc::clone(&a)` and `Arc::clone(&a)` make sharing explicit. These operations increment a reference count and extend allocation lifetime. An atomic count can become a point of contention. For final strong and weak release see [Locks and lifetimes](locks-and-lifetimes.md).
 
 ```rust
 // Idiomatic: clearly a refcount bump
@@ -110,7 +114,9 @@ let b = a.clone();
 
 ### Arc for shared application state
 
-Share immutable application state across async handlers with `Arc<AppState>`, and pass the pool/service through function parameters rather than a global `static`. `Arc` gives cheap multi-owner sharing across tasks without a hidden dependency, and explicit parameters stay testable.
+If the handler needs an independent owner of the whole application state, accept an `Arc<AppState>`. Pass a borrow or the specific service to helpers. Move the handle into a task when the caller can give it up. Check what the framework already clones. Borrowing through an existing Arc does not increment the count.
+
+A by-value clone of a struct with four Arc fields normally clones four handles. Cloning an outer Arc increments only its own strong count. Independent fields are appropriate when callers need different subsets or release schedules. One bundle can retain unrelated resources. See [Shared state](shared-state.md) for a comparison and a test of both lifetimes.
 
 ```rust
 // Idiomatic: state passed in, dependency visible
@@ -125,22 +131,48 @@ pub async fn create_job(
 static DB: Lazy<Pool<Postgres>> = Lazy::new(|| /* ... */);
 ```
 
-## Cow: borrow until you must own
+## One-time initialization: `OnceLock` and `LazyLock`
 
-Use `Cow<str>` / `Cow<[T]>` when reading from an external buffer (FFI, file, network) where most paths only read. `Cow` holds either a borrow or an owned value, so it allocates a fresh `String`/`Vec` only when a mutation actually demands it — not just to satisfy the type system.
+For a value computed once and then shared for the rest of the program — a compiled regex, a parsed
+config, a connection pool — `std` has the primitives; `lazy_static` and `once_cell` are no longer
+needed. `LazyLock` initializes on first deref, `OnceLock` lets you supply the value later (useful
+when initialization needs arguments that aren't available at load time).
 
 ```rust
-// Idiomatic: no allocation when the input is already valid
-let c: Cow<str> = unsafe { CStr::from_ptr(c_ptr) }.to_string_lossy();
-println!("{c}");
+// Idiomatic — initialized once, on first use, thread-safely
+static PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").expect("static pattern is valid"));
 
-// Avoid: eager owned copy you never mutate
-let s: String = some_cstr.to_string_lossy().into_owned();
+static CONFIG: OnceLock<Config> = OnceLock::new();
+pub fn config() -> &'static Config {
+    CONFIG.get_or_init(Config::from_env)
+}
+
+// Avoid — re-parses on every call, and references to `static mut` are denied by default in edition 2024
+fn pattern() -> Regex { Regex::new(r"...").unwrap() }
+```
+
+These static examples can yield static references. A field borrows for the lifetime of its owner. A panicking `OnceLock::get_or_init` leaves the cell uninitialized for retry. A panicking `LazyLock` initializer poisons it permanently. Avoid recursive initialization.
+
+## Cow: borrow until you must own
+
+A `Cow` can borrow a valid UTF-8 string and own a replacement if decoding requires it. Take a borrowed `CStr` once the boundary has established its lifetime and terminator. Keep the owner alive through the final use. See [FFI contracts](ffi-contracts.md).
+
+```rust
+use std::borrow::Cow;
+use std::ffi::CStr;
+
+pub fn display_name(name: &CStr) -> Cow<'_, str> {
+    name.to_string_lossy()
+}
 ```
 
 ## Weak: break reference cycles
 
-`Rc`/`Arc` cycles keep strong counts above zero forever, leaking memory; Rust does not detect them. Model ownership to match lifetimes: parents own children with `Rc<T>`, children point back with `Weak<T>`. A `Weak` does not raise the strong count, so it never keeps its target alive.
+`Rc`/`Arc` cycles keep strong counts above zero forever, leaking memory; Rust does not detect them.
+`Weak` can model a non-owning observer or back-reference when the objects already require shared
+ownership. It should not be the default way to encode a graph or tree with cross-links; an arena with
+ID edges is usually simpler and makes topology explicit. See `arena-graphs.md`.
 
 ```rust
 // Idiomatic: owning down, non-owning back-reference up
@@ -168,6 +200,12 @@ if let Some(parent) = leaf.parent.borrow().upgrade() {
 
 Implement `Deref` (and `DerefMut`) so a custom pointer behaves like a reference: it enables `*` and deref coercion. Coercion chains are resolved at compile time with zero runtime cost, so prefer it over manual `*&` juggling.
 
+Implement it **only for types that really are pointers to their target**. Using `Deref` to inherit an
+inner type's methods onto a wrapper (the "`Deref` polymorphism" anti-pattern) produces an API where
+method resolution is invisible, `Self`-returning methods hand back the wrong type, and trait bounds
+never see the borrowed methods. Delegate explicitly instead, or expose the inner value through a
+named accessor — see `api-guidelines-checklist.md` (C-DEREF).
+
 ```rust
 use std::ops::Deref;
 impl<T> Deref for MyBox<T> {
@@ -185,47 +223,15 @@ For a custom contiguous buffer, deref to a slice (`Deref<Target=[T]>` + `DerefMu
 
 ## Drop: deterministic, RAII-style cleanup
 
-Implement `Drop` to tie resource release (file descriptors, locks, raw memory, threads) to value lifetime. The compiler runs `drop` automatically at scope exit on every control-flow path, so early returns and panics cannot skip cleanup the way a manual call can. Conversely, never manually `close()` a `File`/socket/handle — let the owner drop. Manual teardown is redundant and adds error-path leak/double-free bugs.
+Use owning fields to release resources on normal scope exit, early return and unwinding. Destructors can be skipped, for example on abort or when an owner is forgotten. Treat this as a safety constraint if the type wraps raw data. Local variables in a block usually drop in reverse declaration order, while fields drop in declaration order after the object's own destructor.
 
-```rust
-impl Drop for ThreadPool {
-    fn drop(&mut self) {
-        drop(self.sender.take());
-        for worker in &mut self.workers {
-            if let Some(thread) = worker.thread.take() {
-                thread.join().unwrap();
-            }
-        }
-    }
-}
-```
+Call `drop(guard)` to release an owned guard early. Dropping a reference to it leaves the guard in place. If Drop observes borrowed state, keep its owner valid through the guard's destruction. See [Ownership and borrowing](ownership-borrowing.md).
 
-Force early cleanup with `drop(value)` (the prelude `std::mem::drop`), never `value.drop()` — calling the destructor method directly is rejected (E0040) to prevent double frees.
-
-`Drop::drop` takes `&mut self`, returns nothing, and cannot `.await`, so it can neither propagate errors nor do async teardown. For fallible or async cleanup, expose a consuming method that takes `self` and returns `Result` (or is `async fn`); keep `Drop` as a best-effort fallback that swallows errors.
-
-```rust
-// Idiomatic: graceful path returns the error; Drop is best-effort
-impl Connection {
-    pub async fn close(self) -> Result<(), Error> { /* flush, shutdown */ Ok(()) }
-}
-impl Drop for Connection {
-    fn drop(&mut self) {
-        let _ = self.try_close_sync();
-    }
-}
-
-// Avoid: unwrap in Drop turns a cleanup error into a panic mid-unwind
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.flush().unwrap();
-    }
-}
-```
+When shutdown can fail or must await a result, expose an explicit operation that reports failure. Keep the destructor non-panicking and avoid performing the same operation twice. For example, take the resource out of an Option before explicitly releasing it. Design what happens if that operation fails or gets cancelled. For a thread pool, close all job senders and join on an explicit supervisor path as described in [Concurrency](concurrency.md).
 
 ### Move a field out from behind `&mut`
 
-You cannot move a field out of a borrowed struct. Wrap it in `Option<T>` and call `.take()` to swap in `None` and gain ownership of the inner value — the standard pattern for joining a thread or transitioning state in `Drop` or `&mut self` methods.
+To extract a non-Copy field through a mutable reference, leave a valid state. For an optional resource use `Option::take`. If absence is invalid, consider an explicit replacement or a consuming API.
 
 ```rust
 struct Worker {
@@ -251,8 +257,8 @@ f.write_all(&tmp)?;
 
 When hand-writing a reference-counted pointer:
 
-- Store the inner pointer as `NonNull<T>`, not `*mut T`. It is covariant over `T` and statically non-null, ruling out a class of unsound casts.
-- Add `PhantomData<Inner<T>>` so the drop checker knows the type logically owns a `T`; without it, it may permit use-after-free in destructors.
+- A `NonNull<T>` is non-null and covariant in T. Check whether the representation needs invariance before exposing mutation and establish validity separately.
+- Use `PhantomData` to model logical ownership or borrowing omitted by raw fields. Check variance, drop checking and auto traits separately. A marker cannot validate a pointer.
 - Never rely on a destructor running to uphold a safety invariant. `mem::forget` is safe and can skip any `Drop`, so design so a skipped destructor leaks at worst — never causes UB.
 
 ```rust
@@ -262,30 +268,4 @@ pub struct Arc<T> {
 }
 ```
 
-To measure real heap cost instead of guessing (allocation latency correlates poorly with size), install a `#[global_allocator]` that wraps `System` and times each call. **Footgun:** anything that logs inside `alloc`/`dealloc` (`eprintln!`, `println!`) itself allocates and re-enters the hook — without a guard that recursion deadlocks or overflows the stack. Break it with a thread-local re-entrancy flag.
-
-```rust
-use std::cell::Cell;
-
-#[global_allocator]
-static ALLOCATOR: ReportingAllocator = ReportingAllocator;
-
-thread_local! { static IN_HOOK: Cell<bool> = const { Cell::new(false) }; }
-
-unsafe impl GlobalAlloc for ReportingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let start = Instant::now();
-        let ptr = System.alloc(layout);
-        IN_HOOK.with(|g| {
-            if !g.replace(true) {              // skip logging if we re-entered via eprintln!
-                eprintln!("{}\t{}", layout.size(), start.elapsed().as_nanos());
-                g.set(false);
-            }
-        });
-        ptr
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout);
-    }
-}
-```
+For allocation measurements prefer an external profiler. A custom `GlobalAlloc` implementation must satisfy its allocation and layout contracts on every path and must never unwind. Output, formatting, locks and thread-local access can allocate recursively, block or panic. A recursion flag alone cannot establish those guarantees. Review hooks and cleanup using [Unsafe Rust](unsafe-ffi.md).

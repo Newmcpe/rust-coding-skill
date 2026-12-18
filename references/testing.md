@@ -151,25 +151,27 @@ Drive **stress tests** that throw many threads at the same shared state for seve
 
 ```rust
 // Idiomatic — contend on a tiny key set so threads actually collide
-for _ in 0..N_WRITERS { thread::spawn(|| map.insert(key(), val())); }
-for _ in 0..M_READERS { thread::spawn(|| { let _ = map.get(&key()); }); }
+thread::scope(|s| {
+    for _ in 0..N_WRITERS { s.spawn(|| map.insert(key(), val())); }
+    for _ in 0..M_READERS { s.spawn(|| { let _ = map.get(&key()); }); }
+});
 
 // Avoid
 map.insert(1, "a");
 assert_eq!(map.get(&1), Some(&"a")); // never exercises concurrent access
 ```
 
-Stress tests and model checkers can only catch bugs that *panic or assert*, so sprinkle `debug_assert!` through low-level concurrent code. A silently corrupted index produces no signal unless an assertion fires on the interleaving that triggered it.
+Assert the invariant after joining workers and at critical transitions. Include shutdown and panic paths. Debug assertions can aid diagnosis. Keep checks required for memory safety active in every profile.
 
 ```rust
-fn push(&self, val: T) {
-    let idx = self.head.fetch_add(1, Ordering::Relaxed);
-    debug_assert!(idx < self.capacity, "ring buffer overflow");
-    // ...
+fn assert_unique(mut tickets: Vec<usize>, limit: usize) {
+    tickets.sort_unstable();
+    assert!(tickets.iter().all(|&id| id < limit));
+    assert!(tickets.windows(2).all(|pair| pair[0] != pair[1]));
 }
 ```
 
-For small concurrent units, use **`loom`** to exhaustively model-check every interleaving — far more reliable than "it passed a few times". For full suites where Loom's combinatorial blowup is too costly, run **ThreadSanitizer** (`RUSTFLAGS="-Zsanitizer=thread" cargo +nightly test`), whose ~5–15× overhead is constant rather than exponential.
+Use Loom for small instrumented models. Record bounds and operations invisible to the model. ThreadSanitizer can detect data races in executions on supported targets. Neither proves all schedules safe. See `references/atomic-protocols.md`.
 
 ```rust
 #[test]
@@ -181,12 +183,14 @@ fn loom_counter() {
 }
 ```
 
-Run unsafe code under **Miri** (`cargo miri test`). UB like reading uninitialized memory or aliasing two `&mut` to one value may pass normal tests silently; Miri interprets MIR and reports the violation the instant it happens.
+Use **Miri** on supported Rust paths to check executed operations such as raw reads, initialized ranges, alignment and aliasing. Include empty input, partial progress, teardown and panic paths where unwinding is enabled. A clean run cannot establish the safety of every possible caller, input or schedule.
 
-```rust
-// Miri flags this immediately; a normal `cargo test` may pass
-let p: *mut i32 = &mut x;
-let (a, b) = unsafe { (&mut *p, &mut *p) }; // two &mut to the same value — UB
+Isolate native code behind a Rust stand-in with the same documented memory contract for interpreter tests. Separately compile and link the actual C implementation and caller on each supported target. Check layouts, symbols, callback behavior and error paths there. See the [unsafe and FFI exercises](../evals/unsafe-cases.md).
+
+```sh
+# From the skill package root with the nightly Miri component available
+cargo +nightly miri test --manifest-path evals/unsafe-ffi/Cargo.toml
+python3 scripts/test_unsafe_ffi.py --cpp
 ```
 
 ## Integration tests
@@ -226,6 +230,24 @@ Mark slow tests `#[ignore]` so the default run stays fast enough to invoke often
 #[ignore]
 fn expensive_test() { /* takes minutes */ }
 ```
+
+## Tooling worth adopting
+
+The default runner is fine; these earn their keep once a suite grows.
+
+- `cargo nextest run` — one process per test, so a segfault or an `abort` names the culprit instead
+  of killing the run; faster on large suites and it flags flaky retries.
+- `cargo llvm-cov` — real coverage, including doc tests; use it to find untested error paths rather
+  than to chase a percentage.
+- `rstest` — parameterized cases and fixtures without a hand-rolled macro (`#[case(…)]`).
+- `insta` — snapshot assertions for anything long (rendered output, parsed ASTs, error reports);
+  `cargo insta review` turns "the diff is huge" into a two-key decision.
+- `assert_cmd` + `predicates` — end-to-end CLI tests over the real binary: exit code, stdout, stderr.
+- `trybuild` — compile-fail tests, the only way to test that a macro or a sealed trait rejects
+  misuse with the message you intended.
+- `cargo +nightly miri test` checks supported paths under the interpreter. Keep actual foreign calls in a separate native test job.
+- `mockall` / `wiremock` — trait mocks and a real local HTTP server, preferable to threading a
+  hand-written fake through every signature.
 
 ## Doc tests
 
@@ -323,7 +345,11 @@ fuzz_target!(|input: MyInput| { my_function(&input.data, input.n); });
 fuzz_target!(|data: &[u8]| { my_function(data, data.len()); }); // misses field interactions
 ```
 
-Fuzzing only catches panics. **Property testing** (`proptest`) lets you assert *correctness* by cross-checking against a simple, obviously-correct reference implementation: feed both the optimized and the naive version the same generated input and assert they agree. A non-crash check is too weak — a function that always returns `[]` passes it.
+A crash-only fuzz target finds panics, aborts, and sanitizer-detected failures, but it cannot detect a
+plausible wrong answer. Strengthen fuzz targets with assertions or differential checks when a useful
+oracle exists. **Property testing** (`proptest`) is a convenient way to state those invariants and
+shrink a failing structured input. Cross-check optimized code against a simple reference
+implementation when possible; a non-crash property alone is too weak for functional correctness.
 
 ```rust
 // Idiomatic — every disagreement is an actionable bug
@@ -336,26 +362,8 @@ proptest!(|(v: Vec<i32>)| {
 
 ## Benchmarking
 
-Wrap reads and writes with `std::hint::black_box` so the optimizer cannot delete the code under test as dead. Use the **pointer form** `black_box(v.as_ptr())`, not `black_box(&v)`: an immutable reference still lets the compiler reason the value is unchanged and elide e.g. a `Vec::push` loop, whereas an observed raw pointer forces it to treat the buffer as live.
+First compare outputs, error behavior and resource lifetime against a reference implementation. Include construction, copying, destruction and I/O only when they belong to the question. Move fixture generation out of a pure computation benchmark. Keep genuine request setup in an end-to-end test.
 
-```rust
-// Idiomatic
-black_box(vs.as_ptr());
-vs.push(i);
-black_box(vs.as_ptr());
+Use `std::hint::black_box` on relevant inputs and results when needed. It is a best-effort compiler hint. Passing a raw pointer alone does not ensure the work that produced the pointed-to bytes survives optimization. Inspect surprising results and repeat under matched conditions. Keep allocator instrumentation out of the timing build.
 
-// Avoid
-b.iter(|| factorial(15));      // result folded to a constant
-black_box(&vs);                // immutable borrow — loop may still be optimized away
-```
-
-Keep the measured loop body to the operation under test only: no I/O, no RNG, no timing calls. A single `println!` inside a million-iteration loop dominates the measurement (it locks stdout, formats, syscalls) and the real function vanishes into the noise. Move all setup outside the region.
-
-```rust
-// Idiomatic
-let input = rand::random::<u64>(); // generated once, outside the hot loop
-for _ in 0..1_000_000 { black_box(my_function(input)); }
-
-// Avoid
-for i in 0..1_000_000 { println!("iter {i}"); my_function(); } // measuring println!
-```
+Use the [memory exercise](../evals/memory-cases.md) for equivalent workloads and separate measurements. See [Performance](performance.md) for order balancing, normalized times, noise and interpretation.

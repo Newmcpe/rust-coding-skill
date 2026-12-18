@@ -92,7 +92,52 @@ match opt {
 if let Some(v) = opt { use_value(v); }
 ```
 
-Use `if let` only for *refutable* patterns and plain `let` only for *irrefutable* ones. `let Some(x) = opt;` fails to compile (None uncovered); `if let x = 5` warns about a pointless branch.
+Use `if let` only for *refutable* patterns and plain `let` only for *irrefutable* ones: `let Some(x) = opt;` fails to compile (the `None` case is uncovered) and `if let x = 5` warns about a pointless branch.
+
+When the refutable case simply exits, that is what `let … else` is for. The binding lands in the enclosing scope, so the happy path stays unindented and the failure path is explicit; the compiler enforces that the `else` block diverges (`return`, `break`, `continue`, `panic!`).
+
+```rust
+// Idiomatic — no rightward drift, and `host`/`port` are live for the rest of the function
+let Some((host, port)) = spec.split_once(':') else {
+    return Err(Error::MalformedAddr);
+};
+
+// Avoid — the whole body lives inside the `if let`
+if let Some((host, port)) = spec.split_once(':') {
+    /* ... twenty lines ... */
+} else {
+    return Err(Error::MalformedAddr);
+}
+```
+
+Chain conditions rather than nesting them. On edition 2024 (Rust 1.88+), `let` bindings compose with `&&` inside `if` and `while`, so a pattern match and the guards that qualify it live in one condition.
+
+```rust
+// Idiomatic
+if let Some(user) = session.user() && user.is_admin() && !user.suspended {
+    grant(user);
+}
+
+// Avoid — a pyramid that says the same thing
+if let Some(user) = session.user() {
+    if user.is_admin() {
+        if !user.suspended { grant(user); }
+    }
+}
+```
+
+For a boolean answer about a shape, `matches!` replaces a two-arm `match` and reads as the predicate it is. It takes a guard too: `matches!(x, Some(n) if n > 0)`. Clippy flags the long form as `match_like_matches_macro`.
+
+```rust
+// Idiomatic
+let is_terminal = matches!(state, State::Done | State::Failed(_));
+
+// Avoid
+let is_terminal = match state {
+    State::Done | State::Failed(_) => true,
+    _ => false,
+};
+```
 
 Use `while let` to drain `Option`-yielding sources instead of a `loop`/`match`/`break`:
 
@@ -188,13 +233,13 @@ Manipulate filesystem paths with `Path`/`PathBuf`, never raw `String` splitting 
 
 Use byte-string literals (`b"..."`) when building raw protocol or binary bytes rather than `"...".as_bytes()`. It makes the byte nature explicit and avoids any implicit UTF-8/Unicode assumption creeping into a wire format.
 
-Prioritize clarity over premature zero-copy heroics. Rust makes allocations visible (`clone()`, `to_vec()`, `Box::new()`), which tempts over-optimization. A visible `.to_vec()` that keeps signatures clean beats threading `&'a [u8]` and lifetime parameters through every struct to dodge one allocation — optimize only after benchmarks prove it matters.
+A short-lived view into existing storage can keep the API simple. Use an owned result when it must survive independently. Check whether a clone creates a snapshot, allocates a new buffer or only shares a handle.
 
-Don't over-engineer with lifetime-saturated generics when a plain function, `Arc`, or smart pointer does the job. Inscrutable `where for<'a> ...` bounds produce error messages no one can read; if you are fighting the type system this hard, the design is wrong, not the compiler.
+Choose bounds that match the caller's needs. A higher-ranked callback bound can let the callee safely lend local data. Use shared ownership when the data really has independent owners. See [Lifetime design](lifetime-design.md).
 
 ## Numerics & floating point
 
-Integer overflow panics in debug builds but **silently wraps** in `--release`. Never rely on the debug panic to catch overflow in production. When overflow is possible and meaningful, opt in explicitly: `checked_add` (returns `Option`), `saturating_add`, `wrapping_add`, or `overflowing_add` (returns `(value, did_overflow)`).
+Integer addition, subtraction and multiplication panic on overflow with checks enabled and wrap with checks disabled (see `references/numeric-boundaries.md`). Never rely on the debug panic to catch overflow in production. When overflow is possible and meaningful, opt in explicitly: `checked_add` (returns `Option`), `saturating_add`, `wrapping_add`, or `overflowing_add` (returns `(value, did_overflow)`).
 
 ```rust
 // Idiomatic
@@ -204,7 +249,7 @@ let (val, carry) = x.overflowing_add(y); // handle carry explicitly
 let n = x + 1; // panics in debug, wraps to 0 in release for u8::MAX
 ```
 
-Never test floats for exact equality; compare within a tolerance. Decimal values like `0.1` have no exact binary representation, and `f32` vs `f64` widths give bit-different results. Pick the tolerance for your domain — `f32::EPSILON` is only the gap near `1.0`, so it is far too tight for large magnitudes and needlessly loose for tiny ones. Use a relative (or ULP-based) comparison instead of a blanket absolute epsilon.
+Compare approximate measurements within a domain tolerance. Use exact equality for exact values when that matches the contract. Decimal values like `0.1` have no exact binary representation, and `f32` vs `f64` widths give bit-different results. Pick the tolerance for your domain — `f32::EPSILON` is only the gap near `1.0`, so it is far too tight for large magnitudes and needlessly loose for tiny ones. Use a relative (or ULP-based) comparison instead of a blanket absolute epsilon.
 
 ```rust
 // Idiomatic: relative tolerance scaled to the operands' magnitude
@@ -222,11 +267,11 @@ Parenthesize the receiver when applying unary minus to a float literal before a 
 
 ## Performance & memory layout
 
-Prefer stack-allocated (`Sized`) values; reach for `Box`/`Vec` only when the size is unknown at compile time or you genuinely need indirection/sharing. A heap allocation costs a pointer hop, a page-table lookup, and an unpredictable trip through the allocator — `Box::new(40i32)` buys nothing over a plain `i32`.
+`Sized` means compile-time-known size. The storage location depends on the owner and generated code. For example, an array embedded in a boxed value lives within its allocation. Track element storage and owned buffers independently. See [Memory allocation](memory-allocation.md).
 
-Keep hot working sets small and contiguous to stay within CPU cache and the TLB (~100 page entries on x86). Favor `Vec<Particle>` over `Vec<Box<Particle>>`: each `Box` adds an indirection and scatters elements across pages, defeating the prefetcher and cache.
+For sequential scans compare contiguous elements with individually boxed values. Include the hot working set, indirection, object size and any need for address stability. Cache behavior and the cost of moving data depend on access patterns and hardware.
 
-Extract type-independent logic into a non-generic inner function called from a generic wrapper. The compiler monomorphizes the whole generic body once *per concrete type*; code that doesn't depend on the type parameter is duplicated needlessly. An inner `fn` is compiled once and shared.
+If profiles show duplicated generic code, move type-independent work into a non-generic helper and measure the result. See [Performance](performance.md).
 
 ```rust
 fn insert<K: Hash + Eq, V>(map: &mut RawMap, key: K, val: V) {
@@ -235,7 +280,7 @@ fn insert<K: Hash + Eq, V>(map: &mut RawMap, key: K, val: V) {
 }
 ```
 
-Use `Instant` (monotonic) for measuring elapsed time, never `SystemTime` wall-clock differences. Wall-clock time can jump *backwards* (NTP, leap seconds), making `t2.duration_since(t1)` panic or yield garbage. Request a monotonic clock whenever ordering events.
+Use `Instant` for elapsed time. Wall-clock settings can change independently of elapsed time. Measure enough work to exceed timer resolution and compare repeated samples.
 
 ```rust
 // Idiomatic
@@ -288,6 +333,64 @@ let mut key = derive_key(&shared);
 cipher.encrypt(&nonce.into(), plaintext)?;
 shared.zeroize();
 key.zeroize();
+```
+
+## Named anti-patterns
+
+**`Deref` for inheritance.** A wrapper that implements `Deref<Target = Inner>` to borrow `Inner`'s
+methods looks convenient and behaves badly: resolution is invisible at the call site, `Self`-typed
+methods return the wrong type, and generic bounds never see the inherited methods. `Deref` is for
+things that *are* pointers. Delegate explicitly.
+
+**`#![deny(warnings)]` in source.** Denying warnings in CI (`cargo clippy -- -D warnings`) is the
+right gate; baking the attribute into the crate makes every future toolchain — which adds lints —
+break the build for downstream users who can't edit your source. Keep the policy in `Cargo.toml`'s
+`[lints]` table or the CI command, where it can be adjusted without a release.
+
+**Stringly-typed everything.** `fn set(&mut self, key: &str, value: &str)` moves every mistake to
+runtime. An enum or a newtype moves it to compile time (see `data-modeling.md`).
+
+## Temporary mutability
+
+When a value needs mutation only while it is being built, scope the mutation so the binding that
+escapes is immutable. The reader then knows nothing further modifies it, and the compiler enforces
+that.
+
+```rust
+// Idiomatic — mutable during construction, immutable afterwards
+let data = {
+    let mut data = collect_rows()?;
+    data.sort_unstable_by_key(|r| r.id);
+    data
+};
+
+// Also fine: shadow the mutable binding
+let mut data = collect_rows()?;
+data.sort_unstable_by_key(|r| r.id);
+let data = data;
+
+// Avoid — stays `mut` for the rest of the function for no reason
+let mut data = collect_rows()?;
+data.sort_unstable_by_key(|r| r.id);
+```
+
+## Borrowed dynamic dispatch
+
+A borrowed `&mut dyn BufRead` can select a local reader at runtime without a separate owning box. The chosen `BufReader` can still allocate its own buffer.
+
+```rust
+// Borrow the chosen reader for this scope.
+let (mut stdin_read, mut file_read);
+let readable: &mut dyn BufRead = if use_stdin {
+    stdin_read = BufReader::new(io::stdin().lock());
+    &mut stdin_read
+} else {
+    file_read = BufReader::new(File::open(path)?);
+    &mut file_read
+};
+
+// Avoid — heap allocation for a value that never leaves the function
+let readable: Box<dyn BufRead> = if use_stdin { /* ... */ } else { /* ... */ };
 ```
 
 ## Ranges

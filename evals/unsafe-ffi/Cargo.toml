@@ -1,0 +1,11 @@
+[package]
+name = "rust-skill-boundary"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[workspace]

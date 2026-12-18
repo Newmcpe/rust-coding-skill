@@ -1,0 +1,25 @@
+[package]
+name = "rust-skill-memory"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[lib]
+name = "memory_work"
+path = "work.rs"
+
+[[bin]]
+name = "memory-counts"
+path = "counts.rs"
+
+[[bin]]
+name = "memory-time"
+path = "time.rs"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+overflow-checks = true
+
+[workspace]

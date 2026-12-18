@@ -25,7 +25,7 @@ while i < v.len() {
 
 For countdowns use a reversed range instead of a manual decrement: `for n in (1..4).rev()`.
 
-Direct iteration also lets the compiler prove every access is in-bounds and elide bounds checks; `collection[i]` in a `0..len` loop pays for a check on every access and opens a window where the length could change mid-loop.
+Iteration makes valid traversal clear. The optimizer can eliminate checks for iterators and proven index ranges. Inspect optimized code before attributing cost to a particular loop. See [Performance](performance.md).
 
 ### enumerate over a manual counter
 
@@ -47,7 +47,7 @@ for line in quote.lines() {
 
 ### Borrow vs. consume
 
-A bare `for item in collection` calls `into_iter()` and *moves* the collection, leaving it unusable afterward. Prefix with `&` (or call `.iter()`) to borrow; iterate the bare value only when consuming it is intentional.
+A `for` loop passes its expression to `IntoIterator::into_iter`. A Vec passed by value moves. A shared reference copies. An existing mutable slice reference can itself move, so iterate with `slice.iter_mut()` or `&mut *slice` to reuse it later. See [Ownership and borrowing](ownership-borrowing.md).
 
 ```rust
 // Idiomatic — collection survives the loop
@@ -64,7 +64,7 @@ println!("{collection:?}"); // error: value moved
 Pick the iterator deliberately:
 - `iter()` — immutable references (`&T`), collection intact.
 - `iter_mut()` — mutable references (`&mut T`) for in-place edits.
-- `into_iter()` — owned values, consumes the collection (avoids clones when transferring ownership is acceptable).
+- `into_iter()` consumes its receiver. A Vec yields owned values, while a borrowed Vec yields references.
 
 ## Indexed access: panic vs. recover
 
@@ -161,6 +161,25 @@ let total = nums.iter().copied().reduce(|a, b| a + b);             // Option<i32
 
 Iterator transforms win for *simple* pipelines. When the body is large, multi-purpose, or has complex early-exit / error logic that doesn't map cleanly to `try_for_each` or `collect::<Result<_>>()`, an explicit loop is clearer. Don't force an awkward closure.
 
+## Use `itertools` when it removes real machinery
+
+Prefer standard-library adapters when they express the operation clearly. Add `itertools::Itertools`
+when adapters such as `join`, `tuple_windows`, `interleave`, `unique`, or grouping replace a bespoke
+state machine, intermediate allocation, or error-prone indexing. Keep the dependency local to the
+module that uses it and check its MSRV and feature set.
+
+```rust
+use itertools::Itertools;
+
+let csv = names.iter().format(", ").to_string();
+for (previous, current) in samples.iter().tuple_windows() {
+    inspect_transition(previous, current);
+}
+```
+
+Do not import `Itertools` merely to replace an equally clear standard adapter. At a public boundary,
+return an ordinary iterator or collection rather than exposing an adapter type from the dependency.
+
 ## collect into Result and propagate errors
 
 `collect::<Result<Vec<_>, _>>()` short-circuits on the first `Err`, so you can propagate with `?` instead of unwrapping (and panicking) inside the closure.
@@ -202,23 +221,12 @@ impl Iterator for Counter {
 
 ## Reading input as an iterator
 
-Prefer `BufReader::lines()` over a manual `read_line()` loop. The manual form needs a reused `String` buffer, an explicit `buf.clear()` after each line (easy to forget — otherwise lines accumulate), and a zero-length check for EOF. `lines()` yields `Result<String>` and strips the trailing newline for you.
+Use `BufRead::lines` for owned lines with LF or CRLF removed. For repeated processing in one buffer, `read_line` appends to the supplied string and preserves the terminator. Clear the buffer between records and choose matching delimiter semantics. See [Text and I/O](text-and-io.md) for a reusable visitor.
 
 ```rust
-// Idiomatic
 let reader = BufReader::new(File::open(path)?);
 for line in reader.lines() {
-    let line = line?;
-    println!("{line}");
-}
-
-// Avoid — manual buffer, clear, EOF check
-let mut line = String::new();
-loop {
-    let len = reader.read_line(&mut line)?;
-    if len == 0 { break; }
-    print!("{line}");
-    line.clear(); // forget this and lines pile up
+    process(&line?);
 }
 ```
 
@@ -244,7 +252,7 @@ let score = *scores.get(&team_name).unwrap();             // panics if absent
 
 ## HashMap vs BTreeMap
 
-Default to `HashMap` for O(1) average lookup. Reach for `BTreeMap` only when you need keys in sorted order or `.range()` queries — its tree structure costs higher constant factors per operation, so picking it "to be safe" is a needless tax.
+Use `HashMap` for general lookup and `BTreeMap` for sorted traversal or range queries. If both fit the required semantics, compare lookup, scans, updates and memory under the actual key distribution. See [Performance](performance.md).
 
 ```rust
 let index: HashMap<ByteString, u64> = HashMap::new();      // unordered lookups
@@ -252,9 +260,29 @@ let mut voc: BTreeMap<u32, &str> = BTreeMap::new();        // need ordered/range
 for (_k, v) in voc.range(0..500_000) { print!("{v} "); }
 ```
 
+## Picking a container
+
+Reach past `Vec`/`HashMap` when the access pattern asks for it — the wrong container shows up as an
+O(n) scan in a loop or an allocation per operation.
+
+| Need | Container |
+| --- | --- |
+| Ordered sequence, index or push/pop at the end | `Vec<T>` |
+| Push/pop at **both** ends (queue, ring buffer, BFS) | `VecDeque<T>` |
+| "Largest so far", scheduling, top-k | `BinaryHeap<T>` (use `Reverse` for a min-heap) |
+| Membership only | `HashSet<T>` / `BTreeSet<T>` |
+| Key → value, unordered | `HashMap<K, V>` |
+| Key → value, sorted keys or range scans | `BTreeMap<K, V>` |
+| Fixed size known at compile time | `[T; N]` stores elements inline. Individual elements can still own allocations. |
+| Small lookup table | Compare a linear scan with hashing for the actual keys and hit rate. |
+
+`HashMap` keys need `Eq + Hash`; `BTreeMap` keys need `Ord` and give you `range`, `first_key_value`,
+and deterministic iteration order — which also makes tests reproducible. Removing from the middle of
+a `Vec` is O(n) with `remove` but O(1) with `swap_remove` when order doesn't matter.
+
 ## Vec capacity
 
-`Vec::new` starts at capacity zero and reallocates as it grows. When the final size is known up front, `Vec::with_capacity(n)` allocates exactly once — meaningful for large or hot-path collections.
+For a known and bounded result size, `Vec::with_capacity(n)` starts with length zero and room for at least n elements. Pushing up to that count avoids growth of the vector's own buffer. Elements may allocate independently. Zero-sized elements require no element buffer. See [Memory allocation](memory-allocation.md) for byte budgets and fallible growth.
 
 ```rust
 let mut workers = Vec::with_capacity(size);
@@ -263,19 +291,20 @@ for id in 0..size {
 }
 ```
 
-`with_capacity(n)` reserves space but leaves `len() == 0`; only use it where you'll *push* the elements in. APIs that read into a buffer (`recv_from`, `read`) inspect `len()`, not capacity — hand them `vec![0; n]`, which sets both length and capacity, or the call sees a zero-length slice and reads nothing.
+Ordinary slice-based reads see the initialized length. For `Read::read` or `recv_from` prepare an initialized byte slice, then consume only the returned prefix.
 
 ```rust
 let mut request_buf: Vec<u8> = Vec::with_capacity(512); // encoder pushes bytes in
 let mut response_buf: Vec<u8> = vec![0; 512];           // recv_from reads len() bytes
-socket.recv_from(&mut response_buf)?;
+let (used, peer) = socket.recv_from(&mut response_buf)?;
+process(peer, &response_buf[..used]);
 ```
 
-`Vec` never shrinks its allocation on its own. After a bulk removal whose smaller size is the new steady state, call `shrink_to_fit()` to hand the excess capacity back to the allocator; otherwise the old buffer is held indefinitely.
+Removing elements leaves capacity available for reuse. After a lasting reduction consider `shrink_to_fit`, or replace a disproportionately large empty buffer. Shrinking can leave some spare capacity. Check the effect on subsequent growth and on resident memory.
 
 ```rust
 self.particles.retain(|p| p.alive);
-self.particles.shrink_to_fit(); // reclaim freed capacity
+self.particles.shrink_to_fit(); // only after a lasting size reduction
 ```
 
 ## Strings
@@ -299,7 +328,10 @@ let s = format!("{s1}-{s2}-{s3}"); // good
 let s = s1 + "-" + &s2 + "-" + &s3; // moves s1, verbose
 ```
 
-Build strings or transformed `Vec`s with `map(...).collect()` rather than a `for` loop with `push`: the functional form is more declarative and gives the compiler more room to elide intermediate allocations.
+Unicode-correct text handling — grapheme clusters, case folding, non-panicking slicing, parsing,
+and buffered I/O — lives in `references/text-and-io.md`.
+
+Use `map(...).collect()` for an owned transformation when the collected value is needed. A streaming consumer or a reusable output can avoid storing the whole result. Check allocations under the workload.
 
 ```rust
 let steps: Vec<Operation> = input.bytes().map(|b| match b {

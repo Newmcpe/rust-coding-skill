@@ -126,19 +126,35 @@ pub trait Iterator<T> { fn next(&mut self) -> Option<T>; }
 
 ## Static Dispatch vs Trait Objects
 
-Default to generics with trait bounds: monomorphization gives static dispatch, inlining, and zero overhead, and lets you combine multiple bounds (`T: Debug + Draw`) to gate methods at compile time. Methods are statically dispatched *unless* you explicitly write `dyn`, so static is the path of least resistance. Reach for `Box<dyn Trait>` / `&dyn Trait` only when the concrete type must vary at runtime — heterogeneous collections, or storing differently-typed values together — accepting a vtable indirection, lost inlining, but smaller code than mass monomorphization.
+Choose dispatch from the constraints at the boundary:
+
+| Need | Usually choose | Reason |
+| --- | --- | --- |
+| Callers should specialize or inline behavior | `T: Trait` / `impl Trait` | Monomorphization exposes the concrete type to optimization. |
+| The implementation varies at runtime or values are heterogeneous | `&dyn Trait`, `Box<dyn Trait>`, or `Arc<dyn Trait>` | One erased type can hold different implementations. |
+| Compile time or instruction-cache/code size dominates | `dyn Trait` or a non-generic inner helper | Shares one function body across concrete types. |
+| The trait is not dyn-compatible | Generics, an enum, or redesign the object-facing methods | Generic methods and some uses of `Self` cannot be called through a trait object. |
+| The set of variants is closed | An enum | Exhaustive matching often expresses the domain more clearly than a vtable. |
+
+Static dispatch enables inlining but can increase compile time and binary size. Dynamic dispatch
+adds indirection and restricts optimization but may simplify a binary and reduce monomorphization.
+Measure when performance determines the choice.
 
 ```rust
-// Homogeneous, static dispatch — preferred
+// Homogeneous, static dispatch
 pub struct Screen<T: Draw> { pub components: Vec<T> }
 
-// Heterogeneous, runtime dispatch — only when types must mix
+// Heterogeneous, runtime dispatch
 let party: Vec<Box<dyn Draw>> = vec![Box::new(a), Box::new(b)];
 ```
 
-**Library vs binary.** In a *library*, prefer static dispatch (`impl Trait` / generics) so callers keep the freedom to choose; accepting `&dyn Trait` in a public API forces dynamic dispatch on everyone forever. In a *binary*, dynamic dispatch is often the better default — you pay only a vtable lookup and gain cleaner, faster-compiling code.
+Choose dispatch from the API requirements. A generic parameter enables specialization by concrete type. A borrowed trait object can simplify runtime selection without transferring ownership. Evaluate inlining, code size and compile time under the same workload. See [Performance](performance.md).
 
-A supertrait bound (`Shape: Draw`) means "also implements," not "is-a": `&dyn Shape` cannot be upcast to `&dyn Draw`. To keep a trait object-safe, bound `Self`-returning or `Self`-sized methods with `where Self: Sized` so they are excluded from the vtable. Use a `self: Box<Self>` receiver to consume a boxed trait object and return a new state — a bare `self` receiver isn't usable on an unsized trait object.
+A supertrait bound (`Shape: Draw`) means every `Shape` implements `Draw`. Rust 1.86 and later can
+upcast `&dyn Shape` to `&dyn Draw`; respect the crate's MSRV before relying on that coercion. To keep
+a trait dyn-compatible, bound generic, `Self`-returning, or other object-incompatible methods with
+`where Self: Sized` when callers do not need them through the object. Use a `self: Box<Self>` receiver
+to consume a boxed trait object and return a new state.
 
 ```rust
 trait State {
@@ -161,6 +177,20 @@ fn notify<T: Summary>(a: &T, b: &T) {}      // same type required
 fn notify(a: &impl Summary, b: &impl Summary) {} // independent types
 
 fn make() -> impl Summary { Tweet { /* ... */ } } // one concrete type
+```
+
+In edition 2024 a return-position `impl Trait` implicitly captures all in-scope generic parameters. For earlier editions distinguish free functions and inherent methods from trait methods and async functions. When unwanted capture limits callers, consider a precise `use<…>` bound if supported by the minimum Rust version. See [Lifetime design](lifetime-design.md).
+
+```rust
+// Borrows the slice, and says so
+pub fn evens(v: &[u32]) -> impl Iterator<Item = u32> + use<'_> {
+    v.iter().copied().filter(|n| n % 2 == 0)
+}
+
+// Captures nothing: the caller may drop `cfg` immediately, and the compiler checks that
+pub fn counter(cfg: &Config) -> impl Iterator<Item = u32> + use<> {
+    0..cfg.count
+}
 ```
 
 Prefer accepting `impl Iterator<Item = T>` over `&[T]` when you only iterate — callers can pass any iterator with no forced intermediate `Vec`. The same instinct applies to I/O: bound a helper by `R: Read` / `T: BufRead` so one code path serves `File`, `stdin`, sockets, and `Cursor<Vec<u8>>` — and becomes trivially testable with `&[u8]` — instead of duplicating the logic per concrete reader.
@@ -205,11 +235,24 @@ Prefer `TryInto`/`TryFrom` over an `as` cast whenever a numeric conversion can l
 let widened: i64 = n.try_into()?;   // explicit failure path, not `n as i64`
 ```
 
-For read-only string arguments, bound by `AsRef<str>` so callers pass either `&str` or `String` with no forced allocation; reach for `Into<String>` only when the body genuinely needs to own/mutate the value (one allocation at the boundary).
+Use `&str` for a simple borrowed text argument or `AsRef<str>` for a flexible input. `Into<String>` makes ownership explicit. Passing an existing String can transfer its buffer, while converting borrowed text usually copies.
 
 ```rust
 fn is_strong<T: AsRef<str>>(password: T) -> bool { password.as_ref().len() > 5 }
 ```
+
+Choose among the borrowing traits by the promise you need:
+
+- `AsRef<T>` exposes a cheap reference view. It makes no promise that equality, ordering, or hashing
+  behave like `T`.
+- `Borrow<T>` promises that `Eq`, `Ord`, and `Hash` agree between the owned and borrowed forms. That
+  is why `HashMap<String, V>::get` can accept `&str` without allocating.
+- `ToOwned` constructs the canonical owned counterpart of a borrowed value: `str` to `String`, or
+  `[T]` to `Vec<T>`. It underpins `Cow`; use it when an API may preserve a borrow or materialize an
+  owned value.
+
+Use `Borrow` for keyed lookup semantics, `AsRef` for general views, and `ToOwned` at an ownership
+boundary. Do not implement `Borrow` merely because an `as_*` accessor exists.
 
 Many byte-oriented APIs (AEAD nonces/keys) accept `Into<GenericArray<..>>`; call `.into()` on a `[u8; N]` at the boundary instead of manual `clone_from_slice` plumbing.
 
@@ -226,7 +269,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Standard Derives
 
-Derive `Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash` at definition time whenever valid — adding them later is a semver-visible change, and the ecosystem expects them. Consistency rules: keep `Eq` with a matching `Hash` (equal values must hash equal, or hash maps corrupt); don't `.clone()` a `Copy` type (redundant); don't derive `Copy` on large types (hides O(N) copies — force an explicit `.clone()`). Implement `Display` for user-facing text; never parse or persist `Debug` output, whose format is unstable — `{:?}` is for developers, `{}` for end users.
+Implement standard traits when their semantics are natural and useful to callers. Treat each impl as
+part of the API: `Copy`, ordering, hashing, and `Default` all make promises that can constrain future
+representation changes. Derive `Debug` for diagnosable public values unless it would expose secrets.
+Keep `Eq` and `Hash` consistent; do not derive an ordering that has no domain meaning. Implement
+`Display` for user-facing text, and never parse or persist `Debug` output, whose format is unstable.
 
 `#[derive(Foo)]` emits a `where T: Foo` bound for *every* generic parameter, which is sometimes wrong. For a wrapper over `Arc<T>`, the derive demands `T: Clone` even though `Arc<T>: Clone` regardless of `T` — write the impl by hand so `Shared<NotClone>` stays cloneable. More generally, only offer a derive (or accept one) when the generated impl does the obvious, intuition-matching thing; a derive that silently encrypts, deep-copies through an `Arc`, or otherwise surprises is worse than none. When deriving for a generic struct, also remember to state the bounds the derive actually needs (e.g. `T: for<'de> Deserialize<'de>`) so concrete uses compile.
 
@@ -238,21 +285,19 @@ impl<T> Clone for Shared<T> {            // not #[derive(Clone)] — that demand
 
 ## Lifetimes
 
-Lifetime annotations live in the **signature**, not the body — they describe relationships between inputs and outputs, not durations. Annotate only the references that are actually related to the output; tying an unrelated parameter to the return lifetime is misleading.
+Lifetime annotations record relationships. Identify the owner behind each output and any independent inputs. Use the [lifetime design guide](lifetime-design.md) for a caller-based test of the signature.
 
 ```rust
-// Idiomatic — only x is tied to the return
-fn longest<'a>(x: &'a str, y: &str) -> &'a str { x }
-
-// Avoid — needlessly constrains y
-fn longest<'a>(x: &'a str, y: &'a str) -> &'a str { x }
+pub fn after<'text>(text: &'text str, prefix: &str) -> Option<&'text str> {
+    text.strip_prefix(prefix)
+}
 ```
 
-Lean on the three **elision rules** and add explicit names only when the compiler can't map the output: (1) each elided input gets its own lifetime; (2) one input lifetime propagates to all outputs; (3) `&self`/`&mut self` lifetime propagates to all outputs. A function returning a reference with no input to derive it from is an error.
+Each elided input reference normally has a fresh lifetime. If there is exactly one input lifetime, it supplies the elided outputs. When there are several, a borrowed receiver supplies the elided outputs of a method. Use an explicit output lifetime if a different argument or a stored reference is the source. Trait object bounds have separate defaults.
 
 ```rust
-fn first(data: &[Item]) -> Option<&Item> {}            // elided, fine
-fn find<'a>(hay: &'a [u8], needle: &[u8]) -> Option<&'a [u8]> {} // explicit: which input
+fn first(data: &[Item]) -> Option<&Item> { /* ... */ }            // elided, fine
+fn find<'a>(hay: &'a [u8], needle: &[u8]) -> Option<&'a [u8]> { /* ... */ } // explicit: which input
 ```
 
 Annotate every reference field in a struct so the struct can't outlive its borrowed data. Don't reach for `'static` to silence a lifetime error — it usually masks a real scope mismatch that should be fixed structurally.
@@ -261,14 +306,18 @@ Annotate every reference field in a struct so the struct can't outlive its borro
 struct ImportantExcerpt<'a> { part: &'a str }
 ```
 
-**Keep lifetimes out of public APIs.** Annotations are viral — every caller and every wrapping struct must propagate them — and they compose badly with async. Prefer owning the data (move a `String` in) or sharing with `Arc`/`Rc` over threading `&'a` references through your public surface; reserve lifetime-heavy designs for genuinely performance-critical, internal hot paths.
+A borrowed public API works well for views into caller storage. Own data when the result needs to survive independently. Use shared ownership only when distinct owners must retain the same allocation. Changing these contracts can change who may mutate or drop data.
 
 ```rust
-// Idiomatic — composes with async, no viral annotations
-struct MyService { db: Arc<DB>, mailer: Arc<dyn Mailer> }
+pub struct Entry<'a> {
+    pub key: &'a str,
+    pub value: &'a str,
+}
 
-// Avoid in public APIs
-struct MyService<'a> { db: &'a DB, mailer: &'a dyn Mailer }
+pub fn parse_entry(line: &str) -> Option<Entry<'_>> {
+    let (key, value) = line.split_once('=')?;
+    Some(Entry { key, value })
+}
 ```
 
 ## Advanced: DSTs, Variance, HRTBs
@@ -279,9 +328,9 @@ Dynamically sized types (`str`, `dyn Trait`) have no compile-time size and must 
 fn generic<T: ?Sized>(t: &T) { /* works with str, dyn Trait, ... */ }
 ```
 
-A longer lifetime is a subtype of a shorter one (`'static: 'a`), so a `&'static T` works wherever a `&'a T` is expected. Keep your types **covariant** in their lifetime parameters where you can — covariance lets a longer-lived reference stand in for a shorter one. `&mut T` and `Cell<T>` force **invariance** (covariance would let you overwrite a `Cat` with a `Dog` through `&mut Animal`), so don't wrap a field in `&'a mut &'a T` when a plain `&'a T` would do — the extra `&mut` needlessly locks out subtyping.
+`&'a mut T` is covariant in the duration of access `'a` and invariant in the stored type T. `Cell<T>` is also invariant in T. A writable slot expecting a long-lived reference must never accept a shorter one. See [Lifetime design](lifetime-design.md) for nested references and function argument variance.
 
-Use `for<'a>` **higher-rank trait bounds** when a closure or generic must work for *any* lifetime, not one fixed at the call site. The compiler inserts `for<'a>` automatically for simple `Fn` bounds over references, but projections and `Deserialize<'de>`-style bounds need it written out — `for<'de> T: Deserialize<'de>` says "deserializable from any lifetime," which a single `'de` parameter cannot express when the buffer's lifetime is internal.
+A higher-ranked bound such as `for<'a> Fn(&'a str) -> &'a str` works for every suitable borrow, including one local to the callee. A single input parameter `'de` supports borrowing from a particular external buffer. Requiring `for<'de> T: Deserialize<'de>` allows deserialization from a local buffer with no dependency on that temporary input. A type that retains an input borrow generally cannot satisfy that stronger requirement.
 
 ```rust
 where F: for<'a> Fn(&'a (u8, u16)) -> &'a u8

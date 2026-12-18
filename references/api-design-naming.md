@@ -35,6 +35,30 @@ pub fn fetch(&self, ...);
 pub fn store(&mut self, ...);
 ```
 
+### Conversion prefixes advertise cost; getters drop `get_`
+
+The prefix on a conversion is a promise: `as_` is a free borrow-to-borrow view, `to_` does real work
+(allocates or converts), `into_` consumes the receiver. Mismatching them misleads every reader at
+every call site.
+
+```rust
+// Idiomatic
+pub fn as_bytes(&self) -> &[u8] { &self.raw }   // free
+pub fn to_json(&self) -> String { /* ... */ }   // allocates, and says so
+pub fn into_raw(self) -> Vec<u8> { self.raw }   // consumes
+
+// Avoid: `as_` on an allocating method
+pub fn as_json(&self) -> String { /* ... */ }
+```
+
+Getters take the field's name without a `get_` prefix (`fn payload(&self) -> &[u8]`), with `_mut` for
+the mutable pair. Collections expose `iter()` / `iter_mut()` / `into_iter()` and implement
+`IntoIterator` for `&Self` and `&mut Self` so `for x in &coll` works.
+
+The full public-API review list — common trait impls, `Send + Sync` assertions, `# Errors`/`# Panics`
+docs, feature additivity, `#[non_exhaustive]`, destructors that can fail — is in
+`references/api-guidelines-checklist.md`.
+
 ## Constructors
 
 Rust has no built-in constructor syntax, so the ecosystem relies on a strong convention: an associated function (no `self`) that returns `Self`, namespaced under the type and called with `::`. Following it makes your type instantly familiar — every reader knows `Foo::new()` produces a `Foo`.
@@ -79,7 +103,7 @@ impl Config {
 
 ## Method receivers communicate access
 
-Pick the weakest receiver that does the job. The receiver is part of the contract: `&self` promises read-only, `&mut self` warns of mutation, and `self` (owned) tells callers the instance is consumed and can't be used afterward. Over-asking (e.g. `&mut self` for a getter) needlessly constrains callers.
+Choose the least access the method requires. `&self` permits shared access and may still change interior state. `&mut self` requests exclusive access. `self` takes the receiver by value, moving a non-Copy receiver. If an output borrows from elsewhere, check that receiver elision has not tied it to this call. See [Lifetime design](lifetime-design.md).
 
 ```rust
 fn area(&self) -> u32 { self.width * self.height }   // read-only
@@ -119,7 +143,11 @@ Annotate every parameter type explicitly — Rust requires it in signatures by d
 
 ### Generic bounds beat concrete types, with one caveat
 
-Go one step further than `&str`/`&[T]`: take `impl AsRef<str>`, `impl Read`, or `impl IntoIterator` so callers pass whatever they have without manual conversions. The bound states the *minimum* contract you need. Caveat: widening a concrete parameter to a generic one is not always backward-compatible — it can break callers that relied on type inference (e.g. an ambiguous `.collect()` or integer literal), so make the type generic from the start when you can.
+Borrow common views such as `&str`, `&Path`, and `&[T]` when the function only reads them. Use
+`impl Read`, `impl IntoIterator`, or another generic bound when callers materially benefit from
+supplying multiple representations. Generics affect inference, monomorphization, compile time, and
+the public API, so avoid widening every concrete parameter automatically. Such a signature change
+can also break callers that relied on inference.
 
 ```rust
 // Idiomatic
@@ -144,7 +172,12 @@ fn set_name(&mut self, name: &str) { self.name = name.to_string(); }
 
 ## Derive the common traits eagerly
 
-Coherence forbids downstream users from implementing foreign traits on your types, so any trait you *don't* provide is one they cannot add — forcing ugly newtype wrappers. Derive `Debug`, `Clone`, `PartialEq`, and `Default` on essentially every public type, and confirm `Send`/`Sync` hold (a raw pointer or `Rc` field silently revokes them, breaking all threaded and most async use). When you genuinely cannot provide one, document why.
+Coherence forbids downstream users from implementing foreign traits on your types, so omitted trait
+impls can matter. Add `Debug`, `Clone`, equality, hashing, ordering, and `Default` when their semantics
+are natural for the type and useful to callers. Review the commitment each one creates: `Default`
+must identify a sensible value, equality and ordering must match domain meaning, and `Clone` may
+expose an operation you cannot preserve cheaply. Check whether public types retain expected
+`Send`/`Sync` auto-traits, and document intentional exceptions.
 
 ```rust
 // Idiomatic
@@ -157,7 +190,10 @@ pub struct Config { secret: *const u8 }
 
 ### Don't derive `Copy` on public types lightly
 
-`Copy` is part of your public contract and almost impossible to remove later: adding a `String` or any non-`Copy` field is a *breaking change* for every caller relying on implicit copies. `Clone` makes the cost explicit at each call site and never changes move semantics, so promise `Clone` freely and reserve `Copy` for types guaranteed to stay trivially copyable forever.
+`Copy` is part of your public contract and difficult to remove later: adding a non-`Copy` field is a
+breaking change for callers relying on implicit copies. `Clone` makes duplication explicit, but it
+also remains an API and performance promise. Implement it when independent duplication is a stable,
+meaningful operation; reserve `Copy` for values intended to remain cheap and bitwise duplicable.
 
 ```rust
 // Idiomatic — safe to evolve
@@ -169,18 +205,22 @@ pub struct Handle { id: u64, name: String }
 pub struct Handle { id: u64 }
 ```
 
-## Keep traits object-safe by default
+## Keep traits dyn-compatible when callers need trait objects
 
-Whether a trait can be used as `dyn Trait` is an implicit part of its contract, and callers will reach for trait objects you never anticipated. Keep the trait object-safe, and where a method *can't* be (it's generic or returns `Self`), gate that one method with `where Self: Sized` instead of poisoning the whole trait. `Iterator` and `Read` do exactly this.
+“Dyn compatibility” is the current name for what older material calls object safety. Whether a trait
+can be used as `dyn Trait` is part of its public contract. When callers need dynamic dispatch, keep
+the core methods dyn-compatible and gate generic or `Self`-returning conveniences with
+`where Self: Sized`. Rust 1.86 and later also supports upcasting a trait object to one of its
+supertraits; respect the crate's MSRV before relying on it.
 
 ```rust
-// Idiomatic — object-safe trait with an opt-out convenience method
+// Dyn-compatible trait with an opt-out convenience method
 pub trait Processor {
     fn run(&self, data: &[u8]);
     fn run_all(self) where Self: Sized { /* ... */ }
 }
 
-// Avoid — a generic method makes the entire trait non-object-safe
+// This generic method is unavailable through dyn Trait without Self: Sized
 pub trait Processor {
     fn run<T: Debug>(&self, data: T);
 }

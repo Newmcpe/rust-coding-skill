@@ -1,251 +1,94 @@
-# Unsafe & FFI
+# Unsafe Rust and sound abstractions
 
-Writing sound `unsafe` Rust: raw pointers, invariants, undefined behavior, and crossing the C boundary safely.
+State the invariant, identify who maintains it and justify each operation. For a foreign boundary also read [FFI contracts](ffi-contracts.md).
 
-## The Mental Model: `unsafe` Is a Contract, Not an Escape Hatch
+## Start with the public operation
 
-`unsafe` does not turn off safety checks — it transfers responsibility for upholding Rust's invariants from the compiler to *you*. On a function it signals "callers must read the docs and uphold preconditions"; on a block it signals "I have personally verified these operations are sound." Wrapping unsound logic in `unsafe` shifts blame without providing safety.
+1. **Describe the promised result.** State what a safe caller can do before, during and after the operation. Include partial progress on error, ownership after transfer and whether another thread or callback may observe the object.
+2. **Look for a safe implementation.** Use `get`, `split_at_mut`, `copy_from_slice`, `copy_within`, `Vec::push`, `from_le_bytes`, `to_bits` or a standard synchronization primitive when it expresses the requirement. Require a specific reason to take on a manual memory contract.
+3. **Name the facts that must hold.** For each fact, point to a check, type, constructor, source declaration, documented precondition or state transition. Look through helpers and safe methods that can change private state. A comment repeating “the pointer is valid” leaves the central question open.
+4. **Check every exit.** Include errors, panic during construction, a callback that calls back into the object, cancellation, moves, partial destruction and forgotten guards. Keep a valid state visible at every point where control may leave the implementation.
+5. **Choose the boundary.** If the implementation establishes every memory-safety condition for all safe inputs, offer a safe API. If a necessary fact can only be guaranteed by the caller, document it in `# Safety` and use `unsafe fn` at that boundary, or change the interface. State any missing evidence explicitly.
+6. **Test the promise.** Use the smallest safe comparison model. Exercise boundary values, ownership transitions and cleanup. Only pass inputs allowed by the contract, including explicitly supported error cases. Never demonstrate an invalid contract by executing undefined behavior.
 
-Keep these two meanings distinct: `unsafe fn` is a contract *for the caller*; `unsafe {}` is the author's *proof* that the operations inside are sound. Conflating them either hides caller obligations or buries unreviewed assumptions. Never strip an `unsafe` marker off an internal API just to avoid typing `unsafe {}` at call sites — the noise is an intentional prompt to re-check preconditions.
+A concise review identifies the operation, precondition, evidence or missing fact, smallest defensible change and a regression check. Separate a wrong answer or a leak from a violation of the language's validity rules.
 
-Prefer to **not write unsafe at all**. `Rc`, `Arc`, `Mutex`, `Pin`, `once_cell`, `cxx` and friends already contain battle-tested, audited unsafe internals. The unsafe you need has almost certainly already been written and reviewed by someone else. Prefer safe reference types (`&T`/`&mut T`) over raw pointers everywhere — references compile to the same machine code but keep the borrow checker's guarantees.
+## Put obligations in the right place
 
-When unsafe is genuinely unavoidable: keep blocks minimal, add `// SAFETY:` comments stating which precondition you've verified, enable `#![deny(unsafe_op_in_unsafe_fn)]`, run **Miri**, and write extra tests.
+| Construct | Who owes what |
+| --- | --- |
+| `unsafe fn` | Document the caller's obligations before entry, how long they last, and the effects on success and failure. |
+| `unsafe { … }` | Explain in a nearby `// SAFETY:` comment why the specific operation's requirements hold here. Keep the block small enough to see the dependencies. |
+| `unsafe trait` | Specify the additional guarantees every implementation must uphold for safe clients. Use this only when other unsafe code can depend on those guarantees for soundness. |
+| `unsafe impl` | Justify the complete trait contract for every admitted generic argument, including sharing, teardown and panic paths. |
+| `unsafe extern` block | The binding author verifies symbol, ABI, parameter and result types, target and library version. Separately specify call preconditions. |
+| Unsafe attributes | Justify symbol uniqueness or the target's section constraints. Check the final linked artifact. |
 
-```rust
-// Idiomatic: a SAFETY comment positively proves the verified precondition
-unsafe {
-    // SAFETY: idx < arr.len() checked above, so get_unchecked is in-bounds.
-    Some(*arr.get_unchecked(idx))
-}
+Enable `#![deny(unsafe_op_in_unsafe_fn)]` where compatible with project policy. Use explicit blocks even inside unsafe functions. Enforce privacy around representation changes. Review all ways to construct, clone, reset, expose or destroy a value, including derived trait implementations. A private field alone cannot establish an invariant.
 
-// Avoid: a large, undocumented block where any line could be the UB
-unsafe { /* many raw-pointer ops, no reasoning */ }
-```
+Safe trait methods can misbehave or panic. An arbitrary iterator can report an inaccurate `size_hint`. Use it as an allocation hint with appropriate limits. It cannot prove the number of initialized elements. Likewise, a safe comparison, hash function or callback cannot be trusted to preserve a memory-safety property unless your implementation enforces it independently.
 
-## Encapsulate Unsafe Behind a Safe API
+## Pointer and reference decisions
 
-Minimize unsafe *surface area*. A safe wrapper means callers never write `unsafe` themselves, and any memory bug is localized to the one auditable spot. Use `to_bits`/`from_bits` for float↔int reinterpretation rather than `transmute` — same result, zero unsafe.
+Before forming a reference, show all of the following facts for the **entire** borrow, including when it crosses a callback or suspension point.
 
-```rust
-// Idiomatic: validate inputs, hide the unsafe, expose a safe signature
-pub fn split_at_mut(values: &mut [i32], mid: usize) -> (&mut [i32], &mut [i32]) {
-    let len = values.len();
-    let ptr = values.as_mut_ptr();
-    assert!(mid <= len);
-    unsafe {
-        (slice::from_raw_parts_mut(ptr, mid),
-         slice::from_raw_parts_mut(ptr.add(mid), len - mid))
-    }
-}
+| Fact | What to identify |
+| --- | --- |
+| Origin and lifetime | The allocation or owner, its permitted accesses and the event that ends validity. Identify anything that could move, reallocate, release or invalidate the storage first. |
+| Range | Distinguish elements from bytes. Check conversion, multiplication and addition before indexing. A slice spans one allocation with total bytes at most `isize::MAX` and no address wrap. Adjacent allocations remain separate. |
+| Address | A reference must be non-null and suitably aligned, including empty slices and zero-sized elements. Check stricter conditions for the actual operation. |
+| Initialization and validity | Each referenced T is initialized and valid. For raw data, validate integer tags, encodings and lengths before producing restricted Rust values. |
+| Access | A shared view generally prohibits mutation during its lifetime outside `UnsafeCell`. For a mutable slice, keep unrelated access out for its lifetime. Account for reborrows, foreign aliases and concurrent access. |
+| Ownership | A raw pointer conveys neither a deallocation right nor a drop obligation by itself. Name the resource owner and the permitted release operation. |
 
-// Avoid: an unsafe fn forces every caller into an unsafe block
-pub unsafe fn split_at_mut_all_unsafe(/* ... */) { /* ... */ }
-```
+Use `&raw const` or `&raw mut` when a place must be addressed without first creating a Rust reference. For a possibly unaligned packed field, copy a Copy field by value or use a raw pointer with `read_unaligned` after proving the bytes hold a valid value. Avoid implicit borrows in formatting. Unaligned reads still require initialized, readable storage.
 
-## Safety Is Non-Local — Bound It by Module Privacy
+- **Arithmetic.** `add` and `offset` count elements. Establish the method's in-bounds requirements before calculating the pointer. A one-past pointer is not a readable element. Wrapping address arithmetic grants no permission to dereference the result.
+- **Provenance.** Prefer retaining the original pointer and deriving the next one with pointer APIs. Where supported, `addr` inspects the address and `with_addr` or `map_addr` preserves the original pointer's provenance. Pointer/integer casts use the exposed-provenance model. An integer address cannot extend a lifetime, make a handle portable or resurrect an allocation. Exact aliasing rules continue to evolve. Rely on documented guarantees.
+- **Nullability.** `NonNull<T>` guarantees non-nullness only. `NonNull::dangling()` can supply an aligned placeholder for an operation with zero byte extent when that operation permits it. Its address can coincide with a real object. Track initialization separately.
+- **Raw to borrowed.** A return type `&'a T` derived solely from a raw pointer gives no relationship to a real owner. Bind the lifetime to a safe owner and prevent invalidation while the view lives. See [Lifetime design](lifetime-design.md).
+- **Interior mutability.** A cast from a shared pointer to a mutable pointer gives no additional write authority. `UnsafeCell<T>` allows interior mutation of its contents. It does not relax unique-reference requirements or synchronize competing accesses. Use `Cell`, `RefCell`, a lock or atomics when appropriate.
 
-An `unsafe` block's soundness depends on *all* the safe code that establishes the state it relies on. Changing `<` to `<=` in a bounds check, or mutating a field outside the unsafe block, can silently introduce UB. The only bullet-proof boundary is a **module with private fields**: make invariant-breaking helpers private so no outside code can violate the invariants your unsafe code assumes. The wider the visibility (`pub` > `pub(crate)` > private), the larger the trust boundary you must audit.
+## Initialization, moves and cleanup
 
-```rust
-mod vec_impl {
-    pub struct Vec<T> { ptr: *mut T, len: usize, cap: usize }
-    fn make_room(&mut self) { self.cap += 1; } // private: only this module can break the invariant
-}
-```
+Treat storage and live values separately. Keep the exact set of initialized elements in a count or another representation that survives every early exit.
 
-## `unsafe` Traits
+| Transition | Required reasoning |
+| --- | --- |
+| Allocate storage | Use `MaybeUninit<T>`, `Vec::spare_capacity_mut` or a fully initialized buffer. The all-zero pattern must be valid for every field before constructing a zeroed T. |
+| Initialize one slot | Write to a free slot with `MaybeUninit::write` or an appropriate raw write. A raw write skips destruction of any previous contents. Do not first form a reference to an uninitialized T. |
+| Publish a prefix | Verify capacity and actual initialized count. Update length only after initialization and before another fallible operation. Keep ownership of any still-unpublished resources clear. |
+| Read or move out | `ptr::read` and `assume_init_read` copy the representation even for non-Copy types. Transfer the logical ownership once. The old location must no longer be reachable as a second live owner. |
+| Drop or reuse | Remove the slot from the live set before invoking destructors that could panic. Destroy each remaining owned element once on ordinary cleanup. Keep the representation sound during unwinding. |
 
-Mark a trait `unsafe` **only when a wrong safe impl can cause memory unsafety in safe calling code** (e.g. `Send`, `Sync`). Logical traits like `Eq`, `Hash`, `Ord`, `Deref` stay safe even though buggy impls cause wrong answers — so unsafe code must **never** rely on their correctness (don't assume `Hash` is stable or `Deref` returns the same pointer twice).
+`MaybeUninit<T>` can itself be safely borrowed. Its contents cannot be borrowed as T before initialization. Use `assume_init` only when all required fields are initialized and the value is valid, including any ownership invariants. Padding may remain uninitialized. Dropping a `MaybeUninit<T>` does not run T's destructor.
 
-When implementing `Send`/`Sync` by hand, always propagate the bound to generic parameters — a bare `unsafe impl<T> Send` claims thread-safety even for `T = Rc<_>`, which is unsound.
+### Worked example — fixed inline storage
 
-```rust
-// Good: bound propagated — only Send when the contents are
-unsafe impl<T: Send> Send for MyBuf<T> {}
+[Prefix](../evals/unsafe-ffi/prefix.rs) stores an initialized prefix in an array of slots. Read its implementation together with the tests.
 
-// Bad: lies about T — unsound for non-Send T
-unsafe impl<T> Send for MyBuf<T> {}
-```
+- `push` obtains a free slot, writes the element and then increments length. At capacity, it returns the original element.
+- `pop` shortens the live prefix first and moves from its old last slot exactly once. Reusing the slot cannot drop its stale representation.
+- `as_slice` exposes only initialized elements tied to a borrow of the owner. Its array gives alignment even when capacity is zero. Zero-sized elements still have logical counts and may require destruction.
+- The destructor removes an element before dropping it. If that drop panics, the remaining slots may leak. No already-removed value is dropped again. The tests distinguish ordinary cleanup from unwinding before destruction.
 
-## Raw Pointers
+For raw heap storage, compute layout with checked operations such as `Layout::array`. Match the exact allocator and layout for deallocation. Treat zero-sized allocations according to the allocator's contract. `Vec::from_raw_parts` needs ownership, correct allocation layout and capacity, a valid initialized prefix and the correct allocator. A pointer and length alone are insufficient.
 
-- **Only dereference pointers you derived from valid references or allocations you own.** Casting an arbitrary integer address and reading it is immediate UB.
-- **Bound unbounded lifetimes at function boundaries.** Dereferencing a raw pointer yields a reference whose lifetime can silently inflate to `'static`. Constrain it in the signature so the compiler enforces it.
-- **Pick the pointer type by the variance and nullability you need:** `NonNull<T>` (covariant, never-null, enables `Option<NonNull<T>>` niche optimization), `*const T` (covariant, nullable), `*mut T` (invariant in `T`). Prefer `NonNull` in self-referential / intrusive structures.
-- **Use `.offset(n)` / `.add(n)` for pointer arithmetic, not integer addition** — it advances by `n * size_of::<T>()`, so element stride is automatic and stride mistakes are impossible.
-- **Cast `&T` to `*mut T` in two steps:** `&x as *const T as *mut T`. Rust forbids `&T as *mut T` directly, and going through `&mut` to a `static` triggers strict alias analysis (prefer the `*const`-first path).
-- Cap allocations at `isize::MAX` bytes — `ptr::offset` / LLVM GEP take a *signed* offset, so larger allocations can wrap.
+## Panic, cancellation and skipped destructors
 
-```rust
-// Idiomatic: pointer derived from owned data; lifetime bound in signature
-unsafe fn as_ref<'a>(ptr: *const u32) -> &'a u32 { &*ptr }
+- Establish the next valid state before calling user code, allocating, formatting or awaiting. A cleanup guard can track a partially initialized region through unwinding. Check whether a caller could forget or move that guard.
+- Safe code can skip destruction with `mem::forget`, leaked ownership or reference cycles. A forgotten public guard may leak or delay progress, but cannot leave a future safe operation accessing freed storage. Never rely on poisoning for soundness.
+- Prefer normal field order, smaller scopes and `Option::take` to manual destruction. `ManuallyDrop<T>` has the validity rules of T, so it cannot stand in for uninitialized storage. Review moves, safe accessors and derived traits after any manual drop. Avoid representing a publicly movable, already-destroyed owner this way.
+- Keep allocation hooks free of unwinding and operations that might recursively allocate. Logging, formatting, locks and thread-local teardown all require scrutiny. Prefer an external profiler for allocation measurements.
 
-// Avoid: arbitrary address — UB
-let r = 0x012345usize as *const i32;
-unsafe { println!("{}", *r); }
-```
+## Type layout, traits and embedded targets
 
-## Avoid `static mut`
+Use explicit decoding, `from_bits` or checked conversions in place of `transmute`. For a bit reinterpretation establish equal size, validity at both ends, how padding is treated, provenance, later alignment requirements and who destroys any resources. Equal size alone cannot prove compatibility. See [FFI representations](ffi-contracts.md) for native records, nullable pointers and field offsets.
 
-`static mut` makes every access `unsafe`, loses type-safe error handling, and lets callers silently forget to check it (the C `errno` anti-pattern). Use `Result` to surface errors, and thread-safe interior mutability (`Mutex`, `OnceLock`, atomics) for genuinely global state. Distinguish `static` (one fixed address, always a pointer deref) from `const` (value inlined/duplicated at each use site): use `const` for small hot values and `static` for large values you don't want copied.
+For raw-pointer owners check variance, logical ownership and auto traits separately. `NonNull<T>` is covariant in T. A representation that permits writes may need invariance. Choose `PhantomData` to model the actual relationship. It supplies neither memory nor synchronization. Prove `Send` by following ownership and final destruction to another thread. Prove `Sync` by considering every operation available through simultaneous shared references. Check the role of each generic parameter. Prefer automatic derivation. For shared guards and atomics see [Locks and lifetimes](locks-and-lifetimes.md) and [Atomic protocols](atomic-protocols.md).
 
-## Uninitialized Memory
+For `no_std` and freestanding targets, inspect the target ABI, startup runtime, available atomics, allocation support and panic strategy. A library should leave the final panic handler to the application or its runtime. Prefer immutable statics with synchronized interior access. Rust 2024 denies references to `static mut` by default. A raw address avoids implicit reference formation but leaves synchronization and lifetime obligations with the implementation. For hardware I/O use the platform's documented types, width, address and volatile-access contract. Volatile operations do not provide inter-thread synchronization.
 
-Use `MaybeUninit`, not the deprecated `mem::uninitialized` or a useless zeroing write in hot paths. The critical rule: **never form a reference (`&`/`&mut`) to uninitialized data** — it is UB even if you never read through it.
+## Verification
 
-- Use `ptr::addr_of_mut!` to get a field pointer without an intermediate reference.
-- Use `ptr::write` to initialize (no drop of old garbage, no read) and `ptr::read` to move out. Assigning via `*p = x` drops the prior value and reads it as a valid `T` — both UB on uninit memory.
-- Initialize array slots with `MaybeUninit::new(val)`, never `*slot.as_mut_ptr() = val` (which drops uninit memory).
-- For C output-parameter structs with no Rust constructor, start from `mem::zeroed()` in one `unsafe` block, then fill the fields you need before the call.
-
-```rust
-// Idiomatic
-let mut uninit = MaybeUninit::<Demo>::uninit();
-let f_ptr = unsafe { std::ptr::addr_of_mut!((*uninit.as_mut_ptr()).field) };
-unsafe { f_ptr.write(true); }
-let init = unsafe { uninit.assume_init() };
-
-// Avoid: reference to uninitialized field — UB
-let r = unsafe { &mut (*uninit.as_mut_ptr()).field };
-```
-
-## transmute — Almost Always Wrong
-
-- **Reach for a safe alternative first:** `f32::to_bits`/`from_bits`, `as` casts, `bytemuck`. `transmute` is the single most dangerous function in the language.
-- **Never `transmute` `&T` to `&mut T`.** The optimizer assumes a shared reference is immutable for its whole lifetime; violating that lets it miscompile even with no visible mutation. Use `UnsafeCell` for interior mutability instead.
-- **Only `transmute` between `repr(C)` / `repr(transparent)` types with identical layout.** `repr(Rust)` types have no guaranteed field order — even `Vec<i32>` and `Vec<u32>`, or `Foo<u8>` and `Foo<i8>`, may differ.
-- **The one legitimate use is casting a data pointer to a function pointer** — and only when the target memory is executable (`.text`, or `mmap` with `PROT_EXEC`), correctly aligned, and the calling convention matches.
-
-## Type Layout & Representation
-
-- **`#[repr(C)]` on every struct/union/enum that crosses the FFI boundary** or that you cast through raw pointers. Default `repr(Rust)` reorders fields and inserts padding unpredictably; mismatched offsets cause silent data corruption. Use `std::os::raw` aliases (`c_int`, `c_long`, `c_char`) for C integers whose width is platform-dependent.
-- **`#[repr(transparent)]` on single-field newtypes** to guarantee identical layout to the inner type — required before transmuting or casting `*const Wrapper` ↔ `*const Inner`.
-- **Avoid `repr(packed)`** unless memory is critically constrained, and never borrow a packed field — a reference to a misaligned field is UB (and increasingly a hard error). Copying the field out (`let v = p.b;`) is fine.
-- **Don't add `repr(u*)`/`repr(C)` to enums that need the null-pointer optimization** — it inflates size (e.g. `Option<&T>` loses its `size_of::<&T>()` guarantee).
-- **Never map C bitflags to a Rust `enum`.** A Rust enum is only valid for declared variants; `Bar | Baz == 3` is not a variant and constructing it is instant UB. Use a `#[repr(transparent)]` integer newtype with associated constants and bitwise impls (or the `bitflags` crate).
-- **Model C's `void*` as `*const ()`, never `*const Void`** (a pointer to an empty enum). Better still, give each logical C type its own distinct opaque handle so the type system catches pointer confusion at zero cost.
-
-```rust
-#[repr(C)]
-struct Point { x: std::os::raw::c_int, y: std::os::raw::c_int }
-
-// Distinct opaque handles: ctx_method(handle_ptr) is now a compile error
-#[non_exhaustive] #[repr(transparent)] pub struct Ctx(std::ffi::c_void);
-#[non_exhaustive] #[repr(transparent)] pub struct Handle(std::ffi::c_void);
-```
-
-## PhantomData & Variance
-
-Rust forbids unused lifetime/type parameters in struct definitions. `PhantomData<&'a T>` is zero-sized but tells the compiler your type logically holds `&'a T`, fixing variance and drop-check. Choose the variant to match the variance you want:
-
-- `PhantomData<&'a T>` / `PhantomData<T>` — covariant (like `Box`/`Vec`/`&T`).
-- `PhantomData<*mut T>` / `PhantomData<UnsafeCell<T>>` — invariant (like `&mut`/`Cell`).
-- `PhantomData<fn(T)>` — contravariant.
-- `PhantomData<*const ()>` — withdraws `Send` *and* `Sync` (use to enforce a C library's single-thread contract when no raw-pointer field exists).
-
-The wrong choice silently produces unsound variance.
-
-**Drop-check + `#[may_dangle]`:** if your type owns a `T` only through a raw pointer and you relax the drop checker with `unsafe impl<#[may_dangle] T> Drop`, you **must** add `PhantomData<T>` so the drop checker still sees the ownership — otherwise it hands out references to values your `Drop` is about to free.
-
-## Never Let a Panic Cross the FFI Boundary
-
-Unwinding a Rust panic into C is undefined behavior. Either guarantee the function cannot panic, or wrap its body in `std::panic::catch_unwind` and convert to an error code. If cross-language unwinding is *intended*, opt in explicitly with `extern "C-unwind"`; the default `extern "C"` aborts on panic.
-
-```rust
-// Idiomatic: catch at the boundary, return a C-friendly code
-#[no_mangle]
-pub extern "C" fn oh_no() -> i32 {
-    match std::panic::catch_unwind(|| { /* may panic */ 42 }) {
-        Ok(_) => 0,
-        Err(_) => 1,
-    }
-}
-```
-
-## Don't Auto-Trust `Send`/`Sync` for FFI Wrappers
-
-A wrapper holding a raw pointer is correctly `!Send + !Sync` by default — keep it that way unless the C library's docs *explicitly* guarantee thread safety. Only then add `unsafe impl Send`/`Sync`, and gate it on what the docs promise.
-
-## Calling C from Rust
-
-- Declare foreign functions in `extern "C"` blocks and call them inside `unsafe`; use `#[link_name = "..."]` to bind a specific symbol and `_` for unused parameter names. Prefer **sized integer types** (`u32`) over platform-dependent ones (`c_int`) so widths match on both sides; pass struct sizes via `mem::size_of::<T>()`, never a magic number.
-- **Generate bindings with `bindgen`** rather than hand-writing them — a handwritten signature that drifts from the C header is silent UB. Structure FFI as a two-crate stack: `xyzzy-sys` (raw bindgen output, all the unsafe `extern` declarations) and `xyzzy` (safe wrapper). Use `cbindgen` for the reverse direction.
-- **Scope platform imports (`libc`, `winapi`) inside the function that needs them**, and gate platform-specific unsafe at compile time with `#[cfg(...)]` rather than runtime checks — it prevents link errors on unsupported targets at zero cost.
-- **Mark trivial safe↔unsafe bridge wrappers `#[inline]`** so the abstraction is truly zero-cost on hot/FFI paths.
-- **Strings:** use `CString` (owned) / `CStr` (borrowed) — C strings are null-terminated; `String::as_ptr()` has no terminator. Build `argv`-style arrays with `CString::into_raw`, which yields a stable heap pointer.
-- **Nullable callbacks/pointers:** use `Option<extern "C" fn(...)>` / `Option<*mut T>` — the niche optimization maps `None` to null, so you check it with `match` instead of transmuting.
-- **Null returns from C:** convert with `p.as_ref()` to get `Option<&T>` and handle `None` explicitly; never `&*p` an unchecked pointer.
-
-```rust
-extern "C" {
-    #[link_name = "snappy_validate"]
-    fn snappy_validate(src: *const u8, len: size_t) -> i32;
-    fn get_callback() -> Option<extern "C" fn(i32)>; // None == null, no manual check
-}
-
-pub fn validate(src: &[u8]) -> bool {
-    unsafe { snappy_validate(src.as_ptr(), src.len() as size_t) == 0 }
-}
-```
-
-## Exposing Rust to C
-
-Export with `#[no_mangle]` + `pub extern "C"` together — `pub` for visibility, `extern "C"` for the calling convention, `#[no_mangle]` so the symbol keeps its source name. Omitting any one breaks linking. Because C symbols share one global namespace, prefix names (e.g. `mylib_`) to avoid collisions.
-
-```rust
-#[no_mangle]
-pub extern "C" fn mylib_process(v: u32) -> u32 { v * 2 }
-```
-
-## Ownership & Allocation Across the FFI Boundary
-
-- **Free with the same allocator that allocated.** Rust-allocs-then-C-frees (or vice versa) mixes allocators — heap corruption. Provide symmetric `_new`/`_free` pairs.
-- **Hand heap memory to C with `Box::into_raw`** (transfers ownership; returning `&mut *b` leaves the pointer dangling the instant the `Box` drops) and **reclaim it with `Box::from_raw`** in your free function, letting `Box`'s drop deallocate.
-- **Prefer caller-allocated buffers for large or frequently-allocated data** (`fn fill(buf: *mut u8, len: usize)`) — it lets the caller use stack memory, pools, or custom allocators and avoids a round-trip. Reserve implementation-managed allocation for opaque/dynamically-sized results.
-- **Implement `Drop` on wrapper types** so C-allocated resources are freed even on early-return / error paths — the RAII equivalent of a C destructor.
-
-```rust
-#[no_mangle]
-pub extern "C" fn object_new() -> *mut FfiStruct {
-    Box::into_raw(Box::new(FfiStruct::default())) // ownership → C
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn object_free(p: *mut FfiStruct) {
-    if !p.is_null() { drop(Box::from_raw(p)); } // Box drop frees it via the Rust allocator
-}
-```
-
-## Exception Safety in Unsafe Algorithms
-
-Code that temporarily breaks invariants (e.g. raising a `Vec`'s `len` before its slots are written) must ensure a panic in that window can't expose the broken state. Rust has no `finally`: encode cleanup in a **guard struct's `Drop`** (the `Hole` / `RawVec` pattern), or order operations so the invariant-restoring step (`set_len`) runs **only after** every fallible operation succeeds — never bump `len` before the slots are filled, or a panic in `T::default()`/`clone()` runs destructors on uninitialized memory.
-
-```rust
-// Idiomatic: write all slots first, raise len last
-unsafe {
-    for i in 0..fill { self.ptr().add(start + i).write(T::default()); }
-    self.set_len(start + fill); // only reached if no write panicked
-}
-```
-
-## Building Collections: ZSTs and Sentinels
-
-When implementing raw containers, zero-sized types are the perennial footgun:
-
-- Use `NonNull::dangling()` as the sentinel for "nothing allocated" and ZST allocations — it's non-null (satisfying `NonNull`'s invariant and the allocator contract) and well-aligned. Never use `null_mut()`.
-- For ZSTs, set `cap = usize::MAX` upfront and `assert!(size_of::<T>() != 0)` in `grow()` — ZSTs never OOM, so capacity would otherwise wrap.
-- In `size_hint`, divide by `if elem_size == 0 { 1 } else { elem_size }` to avoid divide-by-zero.
-- Skip `dealloc` when `cap == 0 || elem_size == 0` — calling the allocator with a zero-sized layout or dangling pointer is UB.
-- Use `ManuallyDrop` to destructure a `Drop` type (e.g. building `IntoIter` from a `Vec`) without freeing the buffer it still points to.
-
-## `no_std`, Kernels & Freestanding Binaries
-
-- A `#![no_std]` binary or cdylib needs **exactly one** `#[panic_handler]` in its whole dependency graph — zero leaves `panic!` unresolved, multiple is a link error.
-- Unwinding needs runtime support `no_std` lacks: set `panic = "abort"` in **both** `[profile.dev]` and `[profile.release]` (with `opt-level = "z"`, `lto = true`, `codegen-units = 1` for minimal size), not just release.
-- Make freestanding entry points `#[no_mangle] pub extern "C" fn _start() -> !` — `no_mangle` so the linker finds it, `extern "C"` for the bootloader ABI, `-> !` because it never returns. A diverging entry/syscall path with `loop {}` also lets the compiler drop the stack-cleanup epilogue.
-- A kernel `#[panic_handler]` should `intrinsics::abort()` (halt), not `loop {}` (which pegs a core at 100%).
-- For memory-mapped I/O, use `ptr::write_volatile` so the optimizer can't elide hardware-visible stores.
-- Size ABI buffers from `mem::size_of::<usize>() * N` rather than hardcoding byte widths, so layout is correct on both 32- and 64-bit targets. Mirror C ABI structs with `#[repr(C)]`.
-- Re-register self-resetting (SysV) signal handlers at the *start* of each invocation to close the race where a second signal hits the default handler. Suppress/restore signals with `libc::signal(SIG, SIG_IGN/SIG_DFL)` inside `unsafe`.
-- In position-independent / injected code, store data as **stack locals**, never `const` statics — statics bake in absolute addresses that break after relocation; stack data is RIP-relative. To embed bytes into a named section, compute the length as a `const` and store a fixed-size array (`static D: [u8; LEN] = *include_bytes!(...)`) under `#[link_section]`.
+Run the crate's normal tests, exercise zero length, exact capacity, early exits and destruction, then check the pure Rust paths under Miri where supported. Compare against a simple safe model. Keep actual foreign calls in a separate native test that includes the real header. Report the exact target, compiler, modes run and remaining assumptions. A clean run covers the paths executed. See the [exercises and commands](../evals/unsafe-cases.md).

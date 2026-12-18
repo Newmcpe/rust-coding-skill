@@ -1,0 +1,5 @@
+# Blocks whose diagnostics are intentional. Format: file:line  reason
+# Keep this list short — every entry is a check that is no longer running.
+
+data-modeling.md:262  DNS record types are canonically AAAA/NS/CNAME; clippy::upper_case_acronyms is wrong here
+testing.md:318  the block *is* a lint-configuration example, so the lints it enables fire on itself

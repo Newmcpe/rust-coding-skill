@@ -65,7 +65,7 @@ Prefer named-field structs when several values belong together. Tuple indices (`
 
 Use *tuple structs* to make distinct types from identical representations. `Color(i32, i32, i32)` and `Point(i32, i32, i32)` are not interchangeable; the compiler refuses to pass one where the other is expected.
 
-Store owned fields (`String`, not `&str`) by default. Owned data lives as long as the struct does; storing a reference requires a lifetime parameter and ties the struct to a borrow.
+Store owned fields for independently retained data. For a view into an existing buffer, a borrowed field can express the intended lifetime and prevent the view from outliving its source.
 
 Model conceptually-distinct keys as distinct fields even when their types coincide. Separating `identity_key` (long-term signing) from `prekey` (ephemeral key-exchange) into named fields makes accidental reuse a code-review catch; one fused `keypair` hides the lifecycle entirely.
 
@@ -73,7 +73,7 @@ Model conceptually-distinct keys as distinct fields even when their types coinci
 
 Provide a `Type::new()` constructor rather than exposing raw struct-literal construction to callers. A literal forces callers to know every field and couples them to internal layout; `new` hides fields, sets defaults, and can enforce invariants. It's also the community convention.
 
-Use field-init shorthand when a parameter name matches its field, and struct-update syntax to copy unchanged fields. Spelling out every field is verbose and silently drops new fields when the struct grows. Note that `..other` *moves* non-`Copy` fields, consuming the source.
+Use field-init shorthand for matching names. Struct-update syntax moves remaining non-Copy fields from the base. Unmoved fields may still be accessible after a partial move. See [Ownership and borrowing](ownership-borrowing.md).
 
 ```rust
 // Idiomatic
@@ -83,7 +83,7 @@ fn build_user(email: String, username: String) -> User {
 let user2 = User { email: new_email, ..user1 };
 ```
 
-Fill the rest with `..Default::default()` when the type derives `Default`. Set only the fields you care about and let the rest default — invaluable for wide C-compatible or FFI request structs where listing every zero-padded optional field is noise.
+Use `..Default::default()` when the remaining fields have appropriate defaults. For a native request verify the required initializer, size, version and reserved fields against the API. Deriving `Default` establishes Rust field defaults only.
 
 ```rust
 let req = SendRawEmailRequest { raw_message: msg, ..Default::default() };
@@ -328,7 +328,10 @@ Add `Eq` (and `Hash`) beyond `PartialEq` for `HashMap` keys and `BTreeSet`/`Ord`
 struct UserId(u64);
 ```
 
-`Copy` requires `Clone` (derive both together) and is valid only when every field is stack-only and a bitwise copy is always correct — `String`/`Vec` fields make it impossible. Do implement `Copy` for cheap, trivially-copyable types (e.g. fieldless enums); skipping it makes them awkward. Do *not* implement it where the copy is expensive (a huge array) or semantically wrong, since it silently turns moves into copies.
+`Copy` requires `Clone` and is available only when every field is `Copy`. Shared references and raw pointers
+can qualify, while mutable references cannot. `String`, `Vec` and `Box` own their data and cannot implement Copy. Derive it when implicit bitwise duplication is
+both semantically right and expected to remain cheap. Avoid it for large values or public types likely
+to gain owned fields, because it silently changes moves into copies and constrains evolution.
 
 ```rust
 #[derive(Copy, Clone, Debug)]
@@ -343,15 +346,35 @@ Declare program-lifetime values with `const`, not `let`: constants are always im
 const THREE_HOURS_IN_SECONDS: u32 = 60 * 60 * 3;
 ```
 
+Use `const fn` when an operation is useful in both compile-time and runtime contexts and can obey
+const-evaluation restrictions. This is especially useful for validated small values, table setup,
+bit manipulation, and constructors used by constants:
+
+```rust
+pub struct Port(u16);
+
+impl Port {
+    pub const fn new(value: u16) -> Option<Self> {
+        if value == 0 { None } else { Some(Self(value)) }
+    }
+}
+
+const HTTPS: Port = Port::new(443).expect("443 is nonzero");
+```
+
+Making a public function `const` lets downstream constants depend on that ability, so removing
+const-call support later is an API break. Do not force complex logic into `const fn` when runtime
+construction is clearer.
+
 Annotate a type whenever inference is ambiguous — notably after `.parse()`, which otherwise fails with E0282. Default to `i32` for integers and `f64` for floats; reserve `usize`/`isize` for indexing, where they match the platform pointer width.
 
 ```rust
 let guess: u32 = "42".parse().expect("not a number");
 ```
 
-Pick the storage wrapper to match access needs and pay for nothing more: a plain value for stack locals, `Box<T>` for heap indirection, `Rc<T>` for single-threaded sharing, `Arc<Mutex<T>>` only when multiple threads mutate shared state. Reaching for `Arc<Mutex<T>>` by default adds atomic counting and a lock you don't need. For the same reason, prefer flat `Vec`/array layouts over pointer-linked trees: contiguous memory is cache-friendly, while each pointer chase risks a cache miss.
+Choose inline storage, indirection or sharing from ownership and access patterns. Contiguous elements can benefit scans. Larger inline elements can increase move cost and working-set size. Track retained buffers and compare layouts on the target. See [Memory allocation](memory-allocation.md).
 
-Choose arithmetic semantics explicitly when overflow is possible. Bare `+`/`-` panics in debug and wraps in release; pick `checked_*` (returns `Option`), `saturating_*` (clamps), `wrapping_*` (intentional wrap), or `overflowing_*` (value + flag) so behavior is consistent across profiles. On unsigned types especially, `saturating_sub` avoids underflow panics without a manual bounds check.
+Choose arithmetic semantics explicitly when overflow is possible. Integer addition, subtraction and multiplication panic on overflow with checks enabled and wrap with checks disabled (see `references/numeric-boundaries.md`); pick `checked_*` (returns `Option`), `saturating_*` (clamps), `wrapping_*` (intentional wrap), or `overflowing_*` (value + flag) so behavior is consistent across profiles. On unsigned types especially, `saturating_sub` avoids underflow panics without a manual bounds check.
 
 ```rust
 let lower = tag.saturating_sub(ctx_lines); // can't underflow a usize
@@ -372,7 +395,8 @@ impl Clock { fn get() -> DateTime<Local> { Local::now() } }
 The **never type `!`** is the return type for functions that genuinely never return (`exit`, panic handlers, infinite loops). Because `!` coerces to any type, such a call fits any position — the `else` arm of a `match`, a value expression — and the compiler *knows* it diverges. Returning `()` hides that and forces callers to handle a return that can't happen.
 
 ```rust
-fn exit_process(code: i32) -> ! { unsafe { libc::exit(code) } }
+// Only at a process boundary. This skips stack destructors.
+pub fn exit_process(code: i32) -> ! { std::process::exit(code) }
 ```
 
 An uninhabited type has no values, expressing statically-infallible cases. Prefer the standard `std::convert::Infallible` over a hand-rolled `enum Void {}` — it is what `TryFrom`/`FromStr` use, and conversions to other error types are already implemented for it. `Result<T, Infallible>` advertises that the `Err` arm can never occur, so on Rust 1.82+ (`min_exhaustive_patterns`) callers can destructure it with an irrefutable `let Ok(v) = result;` — the compiler sees the `Err` variant is uninhabited. On older toolchains, use `let Ok(v) = result else { unreachable!() };` or a `match`.
